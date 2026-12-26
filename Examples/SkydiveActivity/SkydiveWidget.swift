@@ -132,7 +132,7 @@ private struct VoiceBars: View {
         .frame(width:27,height:20)
         .animation(reduceMotion ? nil : .easeOut(duration:0.12),value:levels)
         .accessibilityElement(children:.ignore)
-        .accessibilityLabel("Microphone level")
+        .accessibilityLabel("麦克风电平")
         .accessibilityValue("\(levels.max() ?? 0) of 8")
     }
 }

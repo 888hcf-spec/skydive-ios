@@ -208,3 +208,43 @@ typeText 仅 ASCII 且需英文键盘布局。
 暂时无法实现：自备 API Key / OpenAI 兼容接口替代实时语音
 （协议专有）；App 内自备开发者镜像挂载（无公开 API 路径，
 未做绕过尝试）。
+
+## 八、build 78：中文版 + 多厂商模型 API + 免 GPT 语音模式（2026-12-26）
+
+范围（只动 `iphone-standalone-ipa` 分支，main 与核心控制/配对/隧道/
+实时语音协议未动）：
+
+- 中文版：主界面、设置、配对引导、其他控制面板、回复收件箱、
+  麦克风测试、实时会话状态/错误提示、Live Activity 标题、权限用途
+  说明、快捷指令标题与 zh-Hans 短语全部简体中文；本地指令支持中文
+  （向下滚动/点击 X/输入 X，英文指令保留）。未翻译：未接入主界面的
+  开发者诊断面板（AgentRunnerPanel/SequencePanel/TargetPicker）、
+  代码注释、日志与协议字符串、给模型的系统提示词。
+- 多厂商模型 API（文字模式）：原「OpenAI Vision」固定接口扩展为
+  OpenAI 兼容 chat/completions 可配置接口。预设 DeepSeek
+  （https://api.deepseek.com，deepseek-chat）、OpenAI
+  （https://api.openai.com/v1，gpt-4.1-mini）、自定义
+  （自填 Base URL/模型名）。设置入口在「设置 → 模型 API（文字模式）」
+  与其他控制面板内；含厂商选择、Base URL、模型、Key 输入、连接
+  测试。API Key 只存钥匙串（service = `<bundleID>.modelapi`，
+  按厂商分 account），不进仓库。3 步上限、动作校验与安全提示词
+  与原测试模式一致，未放宽。
+- DeepSeek 限制如实标注：deepseek-chat 不支持看图，每步只发送
+  本机 OCR（zh-Hans + en-US）识别出的屏幕文字清单与坐标，不发送
+  截图；支持看图的模型（OpenAI 预设/自定义开启「模型支持看图」）
+  才发送截图。实时语音仍是 ChatGPT 账号专有协议，DeepSeek 等
+  厂商无兼容接口，未做任何绕过登录/地区限制的处理。
+- 免 GPT 语音模式：iOS 原生 SFSpeechRecognizer（zh-CN，设备支持
+  时 requiresOnDeviceRecognition）+ AVAudioEngine 采集，点按开始/
+  停止；识别文本填入指令，文字模式下经原有确认弹窗后送入同一
+  Agent 循环。AVSpeechSynthesizer 中文播报 Agent 状态/结果，
+  界面可开关。Info.plist 新增
+  NSSpeechRecognitionUsageDescription（简体中文），麦克风用途
+  说明同步中文化并注明语音输入用途；权限拒绝时界面提示并可退回
+  打字。界面如实标注「语音转文字 + 模型执行」，不是 ChatGPT
+  实时语音；ChatGPT 路径原样保留。
+- 版本 0.30.0 不变，build 77 → 78（三处 Info.plist 同步）。
+
+真机待验证（新增）：中文界面完整性、DeepSeek 文字模式 OCR 坐标
+点击准确率、自定义厂商接口兼容性、语音识别权限弹窗与设备端
+识别可用性、播报开关、语音识别与实时会话音频互不干扰。
