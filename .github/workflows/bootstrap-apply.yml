@@ -1,0 +1,28 @@
+name: Bootstrap apply standalone adaptation
+
+# One-shot helper: applies standalone-apply.zip (the iphone-standalone-ipa
+# adaptation files) onto this branch, then removes the zip and itself.
+on:
+  push:
+    branches: [iphone-standalone-ipa]
+    paths: [standalone-apply.zip]
+
+permissions:
+  contents: write
+
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: iphone-standalone-ipa
+      - name: Apply adaptation files
+        run: |
+          unzip -o standalone-apply.zip
+          rm standalone-apply.zip .github/workflows/bootstrap-apply.yml
+          git config user.name "888hcf-spec"
+          git config user.email "888hcf@gmail.com"
+          git add -A
+          git commit -m "Standalone iPhone IPA adaptation: external LocalDevVPN route, dual-variant unsigned packaging, Actions workflow"
+          git push origin iphone-standalone-ipa
