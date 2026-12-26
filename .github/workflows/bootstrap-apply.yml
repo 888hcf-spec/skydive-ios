@@ -20,7 +20,7 @@ jobs:
       - name: Apply adaptation files
         run: |
           unzip -o standalone-apply.zip
-          rm standalone-apply.zip .github/workflows/bootstrap-apply.yml
+          rm standalone-apply.zip
           git config user.name "888hcf-spec"
           git config user.email "888hcf@gmail.com"
           git add -A

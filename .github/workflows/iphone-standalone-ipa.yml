@@ -1,0 +1,148 @@
+name: Build standalone Skydive IPA
+
+# Builds the two unsigned IPA variants for the iphone-standalone-ipa branch:
+#   Skydive-embedded-unsigned.ipa  full app; needs a paid Developer Program
+#                                  team to sign (packet-tunnel entitlement).
+#   Skydive-external-unsigned.ipa  no app extensions; free-Apple-ID signable,
+#                                  routes through the LocalDevVPN app.
+# See Docs/standalone-ipa.md. No signing secrets are used or needed.
+on:
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: "Publish a GitHub Release with the built IPAs"
+        type: boolean
+        default: false
+      release_tag:
+        description: "Release tag (only used when publishing)"
+        type: string
+        default: "v0.30.0-standalone.1"
+  push:
+    tags: ["v*-standalone*"]
+    branches: [iphone-standalone-ipa]
+    paths:
+      - Runtime/**
+      - Examples/**
+      - Sources/**
+      - Templates/**
+      - Tests/**
+      - Package.swift
+      - Scripts/**
+      - Config/**
+      - project.yml
+      - dependencies.json
+      - Patches/**
+      - .github/workflows/iphone-standalone-ipa.yml
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    # Same Xcode 27 preview image as validate.yml's ios-build job; the app
+    # targets iOS 27 and does not compile with older Xcodes.
+    runs-on: xcode-27
+    outputs:
+      app_version: ${{ steps.metadata.outputs.app_version }}
+      app_build: ${{ steps.metadata.outputs.app_build }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prepare build tools
+        run: |
+          brew install xcodegen ripgrep
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o /tmp/rustup-init.sh
+            sh /tmp/rustup-init.sh -y --profile minimal --no-modify-path
+          fi
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Build unsigned IPA variants
+        env:
+          CI_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: bash Scripts/build-standalone-ipa.sh
+      - name: Read build metadata
+        id: metadata
+        run: |
+          python3 - <<'PY'
+          import json, os
+          info = json.load(open(".build/build-info.json"))
+          variant = info["variants"][0]
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              out.write(f"app_version={variant['appVersion']}\n")
+              out.write(f"app_build={variant['appBuild']}\n")
+          PY
+      - name: Preserve synthetic OCR fixture on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: synthetic-ocr-fixture
+          path: '**/ocr-fixture-*.png'
+          include-hidden-files: true
+          if-no-files-found: ignore
+      - uses: actions/upload-artifact@v4
+        if: always() && !cancelled()
+        with:
+          name: skydive-standalone-unsigned
+          path: |
+            .build/Skydive-embedded-unsigned.ipa
+            .build/Skydive-external-unsigned.ipa
+            .build/SHA256SUMS
+            .build/build-info.json
+          if-no-files-found: error
+
+  publish:
+    # Manual opt-in: workflow_dispatch with publish_release=true, or pushing
+    # a v*-standalone* tag.
+    if: (github.event_name == 'workflow_dispatch' && inputs.publish_release) || startsWith(github.ref, 'refs/tags/')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: skydive-standalone-unsigned
+          path: release-assets
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.release_tag || github.ref_name }}
+          APP_VERSION: ${{ needs.build.outputs.app_version }}
+          APP_BUILD: ${{ needs.build.outputs.app_build }}
+        run: |
+          cat > release-notes.md <<EOF
+          Skydive for iOS ${APP_VERSION} (build ${APP_BUILD}) — standalone branch build.
+
+          Both IPAs are **unsigned** and cannot be installed as-is. Sign with
+          your own Apple ID / team first (for example with an on-device signer).
+
+          - \`Skydive-external-unsigned.ipa\` — for a **free Apple ID**: no app
+            extensions; routes phone control through the free LocalDevVPN app
+            (Device IP 10.7.0.1/32, Tunnel IP 10.7.1.1/32). No Live Activity.
+          - \`Skydive-embedded-unsigned.ipa\` — full app with the built-in
+            packet-tunnel extension and Live Activity; signing requires a
+            **paid Apple Developer Program** team.
+
+          Pairing happens on the iPhone (Settings → Privacy & Security →
+          Developer Mode, six-digit code). Developer services must already be
+          prepared on the phone; see Docs/standalone-ipa.md for the full
+          setup, limits, and what still needs a computer once.
+
+          Verify downloads against SHA256SUMS. Build metadata: build-info.json.
+          EOF
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" --clobber \
+              release-assets/Skydive-external-unsigned.ipa \
+              release-assets/Skydive-embedded-unsigned.ipa \
+              release-assets/SHA256SUMS \
+              release-assets/build-info.json
+          else
+            gh release create "$TAG" \
+              --target "$GITHUB_SHA" \
+              --title "Skydive ${APP_VERSION} (build ${APP_BUILD}) standalone" \
+              --notes-file release-notes.md \
+              release-assets/Skydive-external-unsigned.ipa \
+              release-assets/Skydive-embedded-unsigned.ipa \
+              release-assets/SHA256SUMS \
+              release-assets/build-info.json
+          fi
