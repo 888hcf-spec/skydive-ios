@@ -68,3 +68,5 @@ if [[ "${SKIP_TESTS:-}" != "1" ]]; then
   swift test
   swift test --package-path Runtime
 fi
+
+# build 78 speech trigger
