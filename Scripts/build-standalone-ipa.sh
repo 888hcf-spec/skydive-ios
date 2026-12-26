@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# standalone branch build trigger
 # Build the standalone Skydive IPA variants on macOS with Xcode 27.
 #
 # Produces two genuinely unsigned archives in .build/:
