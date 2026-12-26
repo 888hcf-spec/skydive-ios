@@ -18,6 +18,20 @@ import Vision
 final class ProbeModel {
     @ObservationIgnored let localConnection = CellUseTunnelController(
         providerBundleIdentifier: (Bundle.main.bundleIdentifier ?? "com.example.skydive") + ".tunnel")
+    /// The embedded packet tunnel needs the packet-tunnel-provider entitlement,
+    /// which only a paid Apple Developer Program team can sign. The standalone
+    /// external-tunnel IPA therefore ships without GlideTunnel.appex and routes
+    /// through the separate LocalDevVPN app instead (same 10.7.0.1 peer). When
+    /// the extension is present the user may still choose the external route.
+    var embeddedTunnelAvailable: Bool {
+        guard let plugIns = Bundle.main.builtInPlugInsURL else { return false }
+        return FileManager.default.fileExists(
+            atPath: plugIns.appendingPathComponent("GlideTunnel.appex").path)
+    }
+    var usesExternalTunnel: Bool {
+        if !embeddedTunnelAvailable { return true }
+        return UserDefaults.standard.string(forKey: "skydive.tunnelMode") == "external"
+    }
     private(set) var advertising = false
     private(set) var pairedNow = false
     private(set) var justPairedDevice: DeviceSummary?

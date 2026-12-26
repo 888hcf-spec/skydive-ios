@@ -27,8 +27,12 @@ enum GlideReconnectError: Error {
         // Stop already closed the transport. Keep the idle paired client.
         if hasSession || connecting || discoveryActive { await stop() }
         try Task.checkCancellation()
-        do { try await localConnection.connect(displayName:"Skydive") }
-        catch { try Task.checkCancellation(); throw GlideReconnectError.tunnel }
+        // External-tunnel installs route through LocalDevVPN; there is no
+        // embedded provider to start. The user keeps that VPN connected.
+        if !usesExternalTunnel {
+            do { try await localConnection.connect(displayName:"Skydive") }
+            catch { try Task.checkCancellation(); throw GlideReconnectError.tunnel }
+        }
         try Task.checkCancellation()
         await prepare()
         try Task.checkCancellation()

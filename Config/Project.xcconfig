@@ -1,3 +1,8 @@
-PROBE_BUNDLE_ID = com.raynan.celluse
+// Fork default for the iphone-standalone-ipa branch. Override in the
+// gitignored Config/Local.xcconfig (see Local.xcconfig.example). The tunnel
+// provider ID, pairing-vault service and background-task wildcard all derive
+// from this identifier, so keep it stable once paired. If a signing tool
+// rewrites the bundle ID, see Scripts/configure-background-identifier.py.
+PROBE_BUNDLE_ID = com.888hcf.skydive
 PROBE_TEAM =
 #include? "Local.xcconfig"

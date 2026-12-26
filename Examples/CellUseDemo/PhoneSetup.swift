@@ -9,6 +9,7 @@ struct PhoneSetup: View {
     @Bindable var model: ProbeModel
     @Environment(\.dismiss) private var dismiss
     @AppStorage("glide.connectedOnce") private var returning = false
+    @AppStorage("skydive.tunnelMode") private var tunnelMode = "embedded"
     @State private var stage: Stage = .welcome
     @State private var work: Task<Void,Never>?
     @State private var issue = ""
@@ -100,13 +101,13 @@ struct PhoneSetup: View {
                     dismiss()
                 }
             }
-            if !busy && (model.hasSession || !model.devices.isEmpty || model.localConnection.status == .connected) {
+            if !busy && (model.hasSession || !model.devices.isEmpty || model.usesExternalTunnel || model.localConnection.status == .connected) {
                 ToolbarItem(placement:.primaryAction) {
                     Menu {
                         if model.hasSession || model.agentRun != nil {
                             Button("Other controls",systemImage:"slider.horizontal.3") { tools = true }
                         }
-                        if model.hasSession || model.localConnection.status == .connected {
+                        if model.hasSession || (!model.usesExternalTunnel && model.localConnection.status == .connected) {
                             Button("Disconnect",systemImage:"power",role:.destructive) { disconnect() }
                         }
                         if !model.devices.isEmpty {
@@ -119,7 +120,7 @@ struct PhoneSetup: View {
         .interactiveDismissDisabled(busy)
         .onAppear {
             if model.phoneReady { stage = .ready }
-            else if model.localConnection.status == .connected && model.initialized && !model.hasSession {
+            else if (model.usesExternalTunnel || model.localConnection.status == .connected) && model.initialized && !model.hasSession {
                 if model.devices.isEmpty { stage = .pair }
                 else if model.devices.count > 1 || (UserDefaults.standard.string(forKey:"glide.lastPhone").map { saved in
                     !model.devices.contains { $0.id.rawValue == saved }
@@ -144,7 +145,19 @@ struct PhoneSetup: View {
         case .welcome, .starting:
             VStack(spacing:18) {
                 item("network","Local network","Tap Allow so Skydive can find this iPhone.")
-                item("shield","VPN configuration","Tap Allow to connect Skydive to this phone. This can replace another active VPN. Your regular internet traffic stays outside Skydive.")
+                if model.embeddedTunnelAvailable {
+                    Picker("Connection route",selection:$tunnelMode) {
+                        Text("Built-in VPN").tag("embedded")
+                        Text("LocalDevVPN app").tag("external")
+                    }.pickerStyle(.segmented)
+                    if tunnelMode == "external" {
+                        item("shield","LocalDevVPN","Open LocalDevVPN, set Device IP 10.7.0.1/32 and Tunnel IP 10.7.1.1/32, then tap Connect there before continuing. Use this route when Skydive was signed without a paid developer team.")
+                    } else {
+                        item("shield","VPN configuration","Tap Allow to connect Skydive to this phone. This can replace another active VPN. Your regular internet traffic stays outside Skydive.")
+                    }
+                } else {
+                    item("shield","LocalDevVPN","This build has no built-in VPN extension, so it routes through the free LocalDevVPN app. Open LocalDevVPN, set Device IP 10.7.0.1/32 and Tunnel IP 10.7.1.1/32, tap Connect there, then continue here. Keep it connected while Skydive controls this phone.")
+                }
             }.card()
         case .pair, .pairing:
             if let code = model.pairingCode, stage == .pairing {
@@ -212,7 +225,8 @@ struct PhoneSetup: View {
 
     private func disconnect() {
         work?.cancel()
-        model.localConnection.disconnect()
+        // In external mode the VPN belongs to LocalDevVPN; leave it running.
+        if !model.usesExternalTunnel { model.localConnection.disconnect() }
         stage = .welcome
         work = Task { await model.stop() }
     }
@@ -224,15 +238,22 @@ struct PhoneSetup: View {
         work = Task {
             if model.hasSession || model.agentRun != nil || model.initialized { await model.stop() }
             guard !Task.isCancelled else { return }
-            do { try await model.localConnection.connect(displayName:"Skydive") }
-            catch {
-                if !Task.isCancelled { fail("Allow Skydive to add a VPN configuration. If another VPN is active, pause it first.") }
-                return
+            if !model.usesExternalTunnel {
+                do { try await model.localConnection.connect(displayName:"Skydive") }
+                catch {
+                    if !Task.isCancelled { fail("Allow Skydive to add a VPN configuration. If another VPN is active, pause it first. If Skydive was signed with a free Apple ID, go back and choose the LocalDevVPN route instead.") }
+                    return
+                }
             }
             guard !Task.isCancelled else { return }
             await model.prepare()
             guard !Task.isCancelled else { return }
-            guard model.initialized else { fail("Turn on Wi-Fi and allow Local Network in Skydive’s settings.",settings:true); return }
+            guard model.initialized else {
+                fail(model.usesExternalTunnel
+                    ? "Turn on Wi-Fi, allow Local Network in Skydive’s settings, and keep LocalDevVPN connected with Device IP 10.7.0.1."
+                    : "Turn on Wi-Fi and allow Local Network in Skydive’s settings.",settings:true)
+                return
+            }
             model.startDiscovery()
             if forcePair || model.devices.isEmpty { stage = .pair }
             else if model.devices.count == 1 { await find(model.devices[0]) }
@@ -294,7 +315,7 @@ struct PhoneSetup: View {
         case .deviceLocked: fail("Unlock this iPhone and try again.")
         case .deviceBusy: fail("End any other phone control session, then try again.")
         case .developerImageUnavailable,.developerImageIncompatible:
-            fail("Reconnect your iPhone to Xcode on your Mac once to prepare it for control, then try again.")
+            fail("This iPhone’s developer services are not prepared yet. Connect it to Xcode on a Mac once to prepare it for control, or mount the matching developer image with a compatible on-device tool, then try again. Skydive cannot prepare this step by itself.")
         case .needsPairing,.pairingTimedOut,.pairingRejected,.incorrectPairingCode,.corruptPairingRecord,.peerAuthenticationFailed:
             fail("Start pairing again. Select Skydive in Developer Mode and enter the latest code.",pair:true)
         case .decoderFailed,.mediaStalled: fail("Hold this iPhone upright, unlock it and try again.")

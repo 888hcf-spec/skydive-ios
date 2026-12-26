@@ -121,7 +121,9 @@ struct GlideHome: View {
                 guard !Task.isCancelled else { return }
                 switch error as? GlideReconnectError {
                 case .pairing, .choose: setup = true
-                case .tunnel: problem = "Skydive couldn’t start its local VPN. Check for another active VPN and try again."
+                case .tunnel: problem = model.usesExternalTunnel
+                    ? "Skydive couldn’t reach this iPhone. Keep LocalDevVPN connected with Device IP 10.7.0.1, then try again."
+                    : "Skydive couldn’t start its local VPN. Check for another active VPN and try again. If Skydive was signed with a free Apple ID, choose the LocalDevVPN route in Settings → Phone control."
                 case .network: problem = "Check Wi-Fi and Skydive’s Local Network permission, then try again."
                 case .portrait: problem = "Hold your iPhone upright and tap Start again."
                 case .busy: problem = "Phone control is busy. Try again in a moment."
