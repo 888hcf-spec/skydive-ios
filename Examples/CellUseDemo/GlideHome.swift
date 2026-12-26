@@ -395,6 +395,9 @@ private struct SkydiveSettings: View {
                     NavigationLink { ModelProviderSettings() } label: {
                         Label("模型 API（文字模式）",systemImage:"key")
                     }
+                    NavigationLink { SpeechProviderSettings() } label: {
+                        Label("语音识别 API",systemImage:"waveform")
+                    }
                 }
                 Section {
                     Toggle("直接打开 App",isOn:Binding(get:{ !launchDisabled },set:{ launchDisabled = !$0 }))

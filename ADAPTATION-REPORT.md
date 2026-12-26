@@ -248,3 +248,22 @@ typeText 仅 ASCII 且需英文键盘布局。
 真机待验证（新增）：中文界面完整性、DeepSeek 文字模式 OCR 坐标
 点击准确率、自定义厂商接口兼容性、语音识别权限弹窗与设备端
 识别可用性、播报开关、语音识别与实时会话音频互不干扰。
+
+补记（同为 build 78）：可配置语音识别 API。识别方式可选 iOS 原生
+（默认，原路径不变）/ 云端识别 API，设置入口「语音识别 API」
+（设置页与控制面板内）。云端预设：豆包（火山引擎，原生
+WebSocket 二进制协议，wss://openspeech.bytedance.com/api/v3/sauc/
+bigmodel_async，鉴权头 X-Api-Key/X-Api-Resource-Id，资源 ID 默认
+volc.seedasr.sauc.duration 模型 2.0 小时版可改；PCM 16kHz/16bit/
+单声道边录边发、约 200ms 一包、负包结束，临时文本实时显示）；
+Groq（whisper-large-v3-turbo）、硅基流动 SiliconFlow
+（FunAudioLLM/SenseVoiceSmall）、OpenAI（whisper-1）、自定义，
+后四者为 OpenAI 兼容 /audio/transcriptions，录音为 wav
+（16kHz 单声道 PCM，Whisper 与 SenseVoice 均接受）停止后上传，
+language=zh。Key 只存钥匙串（service = `<bundleID>.speechapi`，
+按厂商分 account），不进仓库。识别文本与原生模式走完全相同后续
+路径（填入指令、确认弹窗、同一 Agent 循环与安全限制）；失败如实
+报错，可退回打字/原生模式，不伪造识别结果。界面如实标注云端
+识别需联网、自备 Key、按厂商计费，豆包标注火山引擎开通方式。
+帧编解码为纯函数并已用脚本镜像验证帧头/长度/sequence/末包/
+错误帧；无真实 Key，未做豆包在线验证。

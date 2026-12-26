@@ -6,6 +6,7 @@ struct GlidePanel: View {
     @State private var vision = false
     @State private var command = "向下滚动"
     @State private var config = ModelAPIStore.load()
+    @State private var speechConfig = SpeechAPIStore.load()
     @State private var confirm = false
     @State private var voice = VoiceInputController()
     @AppStorage("skydive.voice.speak") private var speakResults = true
@@ -29,22 +30,41 @@ struct GlidePanel: View {
                         }
                     }
                 } label: {
-                    Label(voice.isListening ? "停止并使用识别结果" : "语音输入",
-                          systemImage: voice.isListening ? "stop.circle.fill" : "mic.fill")
+                    Label(voice.isListening ? "停止并使用识别结果"
+                          : voice.isRecording ? "停止并云端识别"
+                          : voice.isTranscribing ? "识别中…" : "语音输入",
+                          systemImage: voice.isListening || voice.isRecording ? "stop.circle.fill" : "mic.fill")
                 }
                 .buttonStyle(.bordered)
-                .tint(voice.isListening ? .red : nil)
+                .tint(voice.isListening || voice.isRecording ? .red : nil)
+                .disabled(voice.isTranscribing)
                 Toggle("播报结果", isOn: $speakResults)
                     .fixedSize()
             }
-            if voice.isListening {
-                Text(voice.transcript.isEmpty ? "正在聆听…" : "识别中：\(voice.transcript)")
+            if voice.isListening || voice.isRecording {
+                Text(voice.transcript.isEmpty ? (voice.isRecording ? "正在录音…" : "正在聆听…") : "识别中：\(voice.transcript)")
                     .foregroundStyle(.secondary)
+                if !voice.message.isEmpty {
+                    Text(voice.message).foregroundStyle(.secondary)
+                }
             } else if !voice.message.isEmpty {
                 Text(voice.message).foregroundStyle(.secondary)
             }
-            Text("语音模式是「语音转文字 + 模型执行」，不是 ChatGPT 实时语音。识别在本机完成（设备支持时），文字再送入上面的文字模式执行。")
+            Text(speechConfig.mode == .cloud
+                 ? "语音模式是「语音转文字 + 模型执行」，不是 ChatGPT 实时语音。当前用云端识别（\(speechConfig.providerName)）：录音上传识别，需联网，按厂商计费；文字再送入上面的文字模式执行。"
+                 : "语音模式是「语音转文字 + 模型执行」，不是 ChatGPT 实时语音。当前用 iOS 原生识别，设备支持时在本机完成；文字再送入上面的文字模式执行。")
                 .font(.footnote).foregroundStyle(.secondary)
+            NavigationLink {
+                SpeechProviderSettings()
+                    .onDisappear { speechConfig = SpeechAPIStore.load() }
+            } label: {
+                HStack {
+                    Label("语音识别 API 设置", systemImage: "waveform")
+                    Spacer()
+                    Text(speechConfig.mode == .cloud ? "云端 · \(speechConfig.providerName)" : "iOS 原生")
+                        .foregroundStyle(.secondary).lineLimit(1)
+                }
+            }
             if vision {
                 NavigationLink {
                     ModelProviderSettings()
@@ -92,7 +112,7 @@ struct GlidePanel: View {
         }
         .font(.subheadline)
         .padding().background(.indigo.opacity(0.07), in: RoundedRectangle(cornerRadius: 22))
-        .onAppear { config = ModelAPIStore.load() }
+        .onAppear { config = ModelAPIStore.load(); speechConfig = SpeechAPIStore.load() }
         .onChange(of: model.glideStatus) { _, status in
             if speakResults && !status.isEmpty { VoiceSpeaker.shared.speak(status) }
         }
