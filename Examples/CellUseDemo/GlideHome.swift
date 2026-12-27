@@ -35,6 +35,7 @@ struct GlideHome: View {
     @State private var showReply = false
     @State private var apiPanel = false
     @State private var apiSetup = false
+    @State private var doubaoRealtime = false
     @State private var modelConfig = ModelAPIStore.load()
     @State private var speechConfig = SpeechAPIStore.load()
     private var apiModeLabel: String {
@@ -259,6 +260,16 @@ struct GlideHome: View {
                 }.buttonStyle(.plain).frame(maxWidth:380)
                     .animation(reduceMotion ? nil : .easeInOut(duration:0.24),value:live.active)
                 if !account.busy && !live.active && reconnect == nil {
+                    Button {
+                        doubaoRealtime = true
+                    } label: {
+                        Label("豆包实时语音",systemImage:"waveform")
+                            .font(.headline)
+                            .padding(.horizontal,20).padding(.vertical,12)
+                            .frame(maxWidth:380)
+                            .background(Capsule().fill(Color.white.opacity(0.85)))
+                            .overlay(Capsule().strokeBorder(blue.opacity(0.35),lineWidth:1))
+                    }.buttonStyle(.plain).padding(.top,14)
                     if account.signedIn {
                         Button(canStart ? "ChatGPT 实时语音" : "设置手机控制（实时语音）") { beginSharing() }
                             .font(.subheadline).padding(.top,16)
@@ -330,6 +341,9 @@ struct GlideHome: View {
                 ModelProviderSettings()
                     .toolbar { Button("完成") { apiSetup = false } }
             }
+        }
+        .sheet(isPresented:$doubaoRealtime) {
+            DoubaoRealtimeView(model:model)
         }
         .sheet(isPresented:$setup) {
             NavigationStack {

@@ -7,7 +7,9 @@ import DeviceHubMedia
 import DeviceHubPersistence
 import DeviceHubTransport
 import Foundation
+import NetworkExtension
 import Observation
+import Security
 import PhoneProbeCore
 import CellUse
 import UIKit
@@ -248,6 +250,12 @@ final class ProbeModel {
     private(set) var routeSnapshot = RouteDiagnostics.Snapshot(mode: .localVPN)
     private(set) var routeMessage = "Enable LocalDevVPN, then keep Wi-Fi on for discovery."
     private(set) var applyingRoute = false
+    /// True when the last route check did not reach the peer through a VPN
+    /// tunnel, which in external mode means LocalDevVPN is off or misaddressed.
+    var externalRouteBlocked: Bool {
+        usesExternalTunnel && routeSnapshot.path != .tunnel && routeSnapshot.path != .direct
+    }
+    var routePeerIsLocalAddress: Bool { routeSnapshot.path == .localAddress }
 
     struct TransportEvent: Encodable {
         let sequence: UInt64
@@ -328,7 +336,53 @@ final class ProbeModel {
         guard !initialized else { return }
         routeMode = .localVPN
         vpnPeer = TunnelConfiguration.standard.deviceAddress
+        await normalizeResidualState()
         await configureClient()
+    }
+
+    /// Same-bundle overwrite installs keep Keychain pairing and UserDefaults.
+    /// A user who paired in the embedded (paid) build and then overwrote with
+    /// this external build can be left with a stale embedded VPN profile still
+    /// claiming the 10.7.0.1 route, plus route defaults pointing at the old
+    /// tunnel. Normalize before any verification so LocalDevVPN owns the route.
+    /// Pairing records themselves are left untouched.
+    private func normalizeResidualState() async {
+        guard !embeddedTunnelAvailable else { return }
+        let defaults = UserDefaults.standard
+        defaults.set("external", forKey: "skydive.tunnelMode")
+        defaults.set(ConnectionRoute.Mode.localVPN.rawValue, forKey: "probe.routeMode")
+        defaults.set(TunnelConfiguration.standard.deviceAddress, forKey: "probe.vpnPeer")
+        let provider = (Bundle.main.bundleIdentifier ?? "com.example.skydive") + ".tunnel"
+        guard let managers = try? await NETunnelProviderManager.loadAllFromPreferences() else { return }
+        for manager in managers where
+            (manager.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier == provider {
+            manager.connection.stopVPNTunnel()
+            try? await manager.removeFromPreferences()
+        }
+    }
+
+    /// Self-rescue for a pairing record that no longer verifies (for example
+    /// after switching between embedded and external builds). Deletes only
+    /// this app's pairing Keychain items and saved-phone defaults; the user
+    /// then pairs again with a fresh six-digit code.
+    func clearPairingRecord() async {
+        await stop()
+        let service = "\(Bundle.main.bundleIdentifier ?? "PhoneProbe").pairing"
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+        ]
+        SecItemDelete(query as CFDictionary)
+        let defaults = UserDefaults.standard
+        defaults.removeObject(forKey: "glide.lastPhone")
+        defaults.removeObject(forKey: "glide.connectedOnce")
+        devices = []
+        pairedNow = false
+        justPairedDevice = nil
+        lastFailure = nil
+        client = nil
+        initialized = false
+        message = "已清除本机配对记录，请重新配对。"
     }
 
     private func configureClient() async {

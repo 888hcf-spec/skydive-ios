@@ -279,3 +279,56 @@ ChatGPT。ChatGPT 登录降为次要小字入口「连接 ChatGPT（实时语音
 原实时语音流程不动。只动入口/导航层（GlideHome、GlidePanel 默认
 模式参数），配对/隧道/屏幕/点击滑动/ChatGPT 协议/Agent 循环/
 安全限制/打包脚本未动。版本 0.30.0，build 78 → 79。
+
+补记（build 80）：豆包实时语音模式。开始页三入口并存：API 模式
+大按钮、「豆包实时语音」入口、ChatGPT 小字入口。实时协议为火山
+引擎 Doubao-Seed-Realtime-1.0（wss://openspeech.bytedance.com/
+api/v3/seedrealtime，建连头 X-Api-Key 复用语音识别 API 里豆包
+同一把 Key；需另行开通「豆包实时音视频通话模型」，约 0.2 元/
+分钟，设置与会话页均有说明）。JSON 文本事件：session.create
+（model 1.3.0.0、中文系统提示、audio pcm 输入 16kHz/输出
+24kHz 常量集中标注、tools 标准 JSON Schema）、上行
+input_audio_buffer.append 约 20ms 一包 Base64 PCM、下行
+response.output_audio.delta 流式播放、response.canceled 立即
+停播清队列、字幕事件仅展示、错误事件如实报错；静音/恢复发
+input_audio_mute.commit / input_audio_unmute.commit，结束先
+session.close 等回复再断开。工具与现有动作集等价（observe_screen/
+tap/swipe/type_text/wait，未加 launch_app 等新权限），下行
+response.function_call_arguments.done 聚合（response.done 时
+一并执行，3 秒兜底）后以 conversation.item.create（role=tool、
+原 call_id、input_text 结果）回传并 response.create；执行复用
+PhoneInputDelivery + DeviceSession.command，坐标/输入校验与
+GlideAgent 一致，要求手机已连接、竖屏且 Skydive 在后台，开始前
+经用户确认，系统提示禁止发送/付款/删除/敏感操作。画面策略：
+observe_screen 触发或动作执行后发一帧 input_image_buffer.append
+（JPEG 质量约 75、逐级缩小保证 ≤100KB、至多每秒 1 帧），拿不到
+截图时工具结果如实说明，不伪造。未填豆包 Key 时引导去语音识别
+API 设置。只新增 DoubaoRealtime.swift 并改 GlideHome 入口、
+SpeechProvider 说明文案；main、配对、隧道、屏幕获取、点击滑动
+执行层、ChatGPT 协议、已有 API/识别模式、打包脚本未动。
+版本 0.30.0，build 79 → 80。无真实 Key，未在线验证协议细节
+（事件字段、采样率、工具回传格式以官方文档要点为准）。
+
+补记（build 81）：修复「embedded 版配对后覆盖装回 external 版
+连接测试失败」。诊断（源码级）：同 Bundle ID 覆盖安装保留
+Keychain 配对与 UserDefaults；external 版 usesExternalTunnel
+因无 GlideTunnel.appex 恒为 true，prepare() 也强制
+routeMode/vpnPeer 为标准值，故路线默认值本身不残留；但
+embedded 版写入系统的 NETunnelProviderManager VPN 配置不随
+覆盖安装消失，旧内置隧道可能仍占用 10.7.0.1 路由，与
+LocalDevVPN 冲突（未真机证实，为最可能原因）；同时失败时
+routeSnapshot 从未刷新、explain() 只给笼统文案，用户无从
+自救。修复：external 版 prepare() 前自动规范化——写回
+tunnelMode=external、probe.routeMode/vpnPeer 标准值，停止并
+移除本 App 旧内置 VPN 配置（配对记录不动）；连接失败前刷新
+路由诊断，按分类给中文原因与下一步（LocalDevVPN 未连接/
+地址填反、配对失效、本地网络权限、DDI 未准备，沿用
+lastFailure 分类）；失败页与菜单新增「清除配对重新配对」
+（确认弹窗，只删本机配对 Keychain 与已保存手机记录）；
+手机设置页补齐 external 完整步骤并明确「内置 VPN 版需
+付费开发者账号，免费签名请用 external 版 + LocalDevVPN」。
+main、配对协议、隧道执行层、屏幕获取、点击滑动、ChatGPT
+协议、API/豆包实时模式、打包脚本未动。版本 0.30.0，
+build 80 → 81。未真机验证：旧 VPN 配置移除是否需系统
+确认、签名身份变化时 Keychain 配对项能否删除、路由分类
+在真机上的命中情况。

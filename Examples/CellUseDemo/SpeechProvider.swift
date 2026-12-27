@@ -256,7 +256,7 @@ struct SpeechProviderSettings: View {
                         TextField("服务地址（一般不用改）", text: $baseURL)
                             .autocorrectionDisabled().textInputAutocapitalization(.never)
                             .keyboardType(.URL)
-                        Text("豆包走火山引擎原生流式识别协议，只需填 API Key。开通方式：火山引擎控制台 → 豆包语音 → 大模型流式语音识别，创建应用后在 API Key 管理里获取。资源 ID 默认是模型 2.0 小时版（volc.seedasr.sauc.duration），1.0 为 volc.bigasr.sauc.duration，按你开通的版本改。需联网，按厂商计费。")
+                        Text("豆包走火山引擎原生流式识别协议，只需填 API Key。开通方式：火山引擎控制台 → 豆包语音 → 大模型流式语音识别，创建应用后在 API Key 管理里获取。资源 ID 默认是模型 2.0 小时版（volc.seedasr.sauc.duration），1.0 为 volc.bigasr.sauc.duration，按你开通的版本改。需联网，按厂商计费。开始页「豆包实时语音」复用同一把 API Key，但需另行在火山引擎开通「豆包实时音视频通话模型」，按分钟计费（约 0.2 元/分钟）。")
                             .font(.footnote).foregroundStyle(.secondary)
                     } else {
                         TextField("Base URL", text: $baseURL)

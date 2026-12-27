@@ -16,6 +16,7 @@ struct PhoneSetup: View {
     @State private var openSettings = false
     @State private var retryPair = false
     @State private var tools = false
+    @State private var confirmClearPairing = false
 
     enum Stage {
         case welcome, starting, pair, pairing, choose, finding, ready, failed
@@ -113,11 +114,27 @@ struct PhoneSetup: View {
                         if !model.devices.isEmpty {
                             Button("重新配对",systemImage:"arrow.clockwise") { begin(forcePair:true) }
                         }
+                        if !model.devices.isEmpty {
+                            Button("清除配对记录",systemImage:"trash",role:.destructive) { confirmClearPairing = true }
+                        }
                     } label: { Image(systemName:"ellipsis.circle") }.accessibilityLabel("更多选项")
                 }
             }
         }
         .interactiveDismissDisabled(busy)
+        .confirmationDialog("清除配对记录？",isPresented:$confirmClearPairing,titleVisibility:.visible) {
+            Button("清除并重新配对",role:.destructive) {
+                returning = false
+                work = Task {
+                    await model.clearPairingRecord()
+                    guard !Task.isCancelled else { return }
+                    begin(forcePair:true)
+                }
+            }
+            Button("取消",role:.cancel) {}
+        } message: {
+            Text("只清除 Skydive 保存在本机的配对记录，不影响其他 App。清除后需要重新输入六位配对码。")
+        }
         .onAppear {
             if model.phoneReady { stage = .ready }
             else if (model.usesExternalTunnel || model.localConnection.status == .connected) && model.initialized && !model.hasSession {
@@ -156,7 +173,7 @@ struct PhoneSetup: View {
                         item("shield","VPN 配置","点「允许」把 Skydive 连接到这台手机。这可能替换其他正在运行的 VPN，你的正常上网流量不会经过 Skydive。")
                     }
                 } else {
-                    item("shield","LocalDevVPN","此版本没有内置 VPN 扩展，通过免费的 LocalDevVPN App 连接。打开 LocalDevVPN，设置 Device IP 10.7.0.1/32、Tunnel IP 10.7.1.1/32，在那边点连接，再回来继续。Skydive 控制手机期间请保持它连接。")
+                    item("shield","LocalDevVPN（免费路线）","此版本没有内置 VPN 扩展，通过免费的 LocalDevVPN App 连接。步骤：1. 安装并打开 LocalDevVPN；2. 设置 Device IP 10.7.0.1/32、Tunnel IP 10.7.1.1/32；3. 在 LocalDevVPN 里点连接；4. 回到 Skydive 点继续。控制手机期间请保持它连接。注意：内置 VPN 版需要付费开发者账号签名，免费签名请用这个 external 版 + LocalDevVPN，不要装错版本。")
                 }
             }.card()
         case .pair, .pairing:
@@ -212,6 +229,9 @@ struct PhoneSetup: View {
         case .failed:
             if openSettings { Button("打开 Skydive 设置") { UIApplication.shared.open(URL(string:UIApplication.openSettingsURLString)!) } }
             primary(retryPair ? "重新配对" : "重试") { begin(forcePair:retryPair) }
+            if !model.devices.isEmpty && !retryPair {
+                Button("清除配对重新配对") { confirmClearPairing = true }
+            }
         default: EmptyView()
         }
     }
@@ -301,6 +321,8 @@ struct PhoneSetup: View {
         }
         if model.hasSession || model.connecting { await model.stop() }
         guard !Task.isCancelled else { return }
+        await model.refreshRouteDiagnostics()
+        guard !Task.isCancelled else { return }
         explain("无法连接到这台 iPhone。请保持 Wi-Fi 打开、解锁手机，并检查 Skydive 设置里的本地网络权限。",settings:true)
     }
 
@@ -319,7 +341,14 @@ struct PhoneSetup: View {
         case .needsPairing,.pairingTimedOut,.pairingRejected,.incorrectPairingCode,.corruptPairingRecord,.peerAuthenticationFailed:
             fail("请重新配对，在开发者模式里选择 Skydive 并输入最新配对码。",pair:true)
         case .decoderFailed,.mediaStalled: fail("请保持 iPhone 竖直并解锁，然后重试。")
-        default: fail(fallback,settings:settings,pair:pair)
+        default:
+            if model.routePeerIsLocalAddress {
+                fail("地址填反了：Device IP 应为 10.7.0.1/32、Tunnel IP 应为 10.7.1.1/32。请在 LocalDevVPN 里改好并重新连接，再回来重试。")
+            } else if model.externalRouteBlocked {
+                fail("没检测到 LocalDevVPN 通道。请打开 LocalDevVPN，确认 Device IP 10.7.0.1/32、Tunnel IP 10.7.1.1/32 并已连接，再回来重试。如果之前装过内置 VPN 版，旧 VPN 配置已被自动清理，连接 LocalDevVPN 后重试即可。")
+            } else {
+                fail(fallback,settings:settings,pair:pair)
+            }
         }
     }
 }
