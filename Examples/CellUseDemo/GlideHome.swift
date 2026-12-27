@@ -33,6 +33,14 @@ struct GlideHome: View {
     @State private var share = false
     @State private var problem = ""
     @State private var showReply = false
+    @State private var apiPanel = false
+    @State private var apiSetup = false
+    @State private var modelConfig = ModelAPIStore.load()
+    @State private var speechConfig = SpeechAPIStore.load()
+    private var apiModeLabel: String {
+        let speech = speechConfig.mode == .cloud ? speechConfig.providerName : "iOS 原生识别"
+        return modelConfig.providerName + " + " + speech
+    }
     @State private var inbox = ReplyInbox.shared
     @Environment(\.scenePhase) private var phase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -69,15 +77,18 @@ struct GlideHome: View {
             if account.code.isEmpty { return "请完成 OpenAI 登录。" }
             return copied ? "把验证码粘贴到 OpenAI 页面并批准，点「完成」返回。" : "一键复制验证码并打开 OpenAI。"
         }
-        if !account.signedIn { return "用语音在各个 App 之间操作。" }
+        if !account.signedIn {
+            return modelConfig.isComplete
+                ? "当前模式：" + apiModeLabel + "。不用登录 ChatGPT，点下面直接开始。"
+                : "先在设置里填好模型 API（如 DeepSeek）和语音识别 API（如豆包），填好就能直接用，不用登录 ChatGPT。"
+        }
         return canStart ? "开始会话会把屏幕和麦克风共享给 OpenAI。" : "设置屏幕共享和触控。"
     }
     private var actionTitle: String {
         if reconnect != nil { return "取消" }
         if live.active { return "停止会话" }
         if account.busy { return "取消登录" }
-        if !account.signedIn { return "连接 ChatGPT" }
-        return canStart ? "开始会话" : "设置手机控制"
+        return modelConfig.isComplete ? "开始语音操控" : "先填模型 API Key"
     }
 
     private func handleShortcut() {
@@ -91,6 +102,14 @@ struct GlideHome: View {
         }
         account.restoreIfNeeded()
         beginSharing()
+    }
+
+    private func beginAPIMode() {
+        modelConfig = ModelAPIStore.load()
+        speechConfig = SpeechAPIStore.load()
+        if !modelConfig.isComplete { apiSetup = true }
+        else if !model.phoneReady { setup = true }
+        else { apiPanel = true }
     }
 
     private func beginSharing() {
@@ -216,11 +235,11 @@ struct GlideHome: View {
                     if let reconnect { reconnect.cancel() }
                     else if live.active { live.stop() }
                     else if account.busy { login?.cancel() }
-                    else { beginSharing() }
+                    else { beginAPIMode() }
                 } label: {
                     HStack(spacing:10) {
                         if live.active { Image(systemName:"stop.fill") }
-                        else if reconnect == nil && !account.busy && account.signedIn && canStart {
+                        else if reconnect == nil && !account.busy && modelConfig.isComplete {
                             Image(systemName:"waveform").font(.title3.weight(.semibold))
                         }
                         Text(actionTitle).font(.headline)
@@ -239,9 +258,16 @@ struct GlideHome: View {
                     .contentShape(Capsule())
                 }.buttonStyle(.plain).frame(maxWidth:380)
                     .animation(reduceMotion ? nil : .easeInOut(duration:0.24),value:live.active)
-                if !account.busy && !account.signedIn {
-                    Button("改用验证码登录") { usingCode = true; authorize = true }
-                        .font(.subheadline).padding(.top,16)
+                if !account.busy && !live.active && reconnect == nil {
+                    if account.signedIn {
+                        Button(canStart ? "ChatGPT 实时语音" : "设置手机控制（实时语音）") { beginSharing() }
+                            .font(.subheadline).padding(.top,16)
+                    } else {
+                        HStack(spacing:18) {
+                            Button("连接 ChatGPT（实时语音，可选）") { usingCode = false; authorize = true }
+                            Button("验证码登录") { usingCode = true; authorize = true }
+                        }.font(.subheadline).padding(.top,16)
+                    }
                 }
                 if live.streaming {
                     Label("正在与 OpenAI 共享屏幕和麦克风",systemImage:"dot.radiowaves.left.and.right")
@@ -283,7 +309,27 @@ struct GlideHome: View {
         }
         .sheet(isPresented:$settings) {
             SkydiveSettings(model:model,account:account,diagnostics:live.diagnostics)
-                .onDisappear { if !account.signedIn { problem = "" } }
+                .onDisappear {
+                    if !account.signedIn { problem = "" }
+                    modelConfig = ModelAPIStore.load()
+                    speechConfig = SpeechAPIStore.load()
+                }
+        }
+        .sheet(isPresented:$apiPanel) {
+            NavigationStack {
+                ScrollView { GlidePanel(model:model,defaultVision:true).padding() }
+                    .navigationTitle("语音操控").navigationBarTitleDisplayMode(.inline)
+                    .toolbar { Button("完成") { apiPanel = false } }
+            }
+        }
+        .sheet(isPresented:$apiSetup,onDismiss:{
+            modelConfig = ModelAPIStore.load()
+            speechConfig = SpeechAPIStore.load()
+        }) {
+            NavigationStack {
+                ModelProviderSettings()
+                    .toolbar { Button("完成") { apiSetup = false } }
+            }
         }
         .sheet(isPresented:$setup) {
             NavigationStack {

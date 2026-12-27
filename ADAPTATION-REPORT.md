@@ -267,3 +267,15 @@ language=zh。Key 只存钥匙串（service = `<bundleID>.speechapi`，
 识别需联网、自备 Key、按厂商计费，豆包标注火山引擎开通方式。
 帧编解码为纯函数并已用脚本镜像验证帧头/长度/sequence/末包/
 错误帧；无真实 Key，未做豆包在线验证。
+
+补记（build 79）：主界面入口改为 API 模式默认。Hu 真机反馈主按钮
+仍是「连接 ChatGPT」、他无法登录 GPT。现主按钮为「开始语音操控」
+（已配置模型 API 时）直接进入 GlidePanel（默认模型 API 文字模式），
+未配置时为「先填模型 API Key」引导到模型 API 设置；手机未连接时
+先走原 PhoneSetup 配对。主界面副标题显示当前模式（如
+「DeepSeek + 豆包（火山引擎）」）或首次引导文案，写明不用登录
+ChatGPT。ChatGPT 登录降为次要小字入口「连接 ChatGPT（实时语音，
+可选）」/「验证码登录」，已登录用户保留「ChatGPT 实时语音」入口，
+原实时语音流程不动。只动入口/导航层（GlideHome、GlidePanel 默认
+模式参数），配对/隧道/屏幕/点击滑动/ChatGPT 协议/Agent 循环/
+安全限制/打包脚本未动。版本 0.30.0，build 78 → 79。

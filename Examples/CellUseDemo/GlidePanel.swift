@@ -3,7 +3,13 @@ import CellUse
 
 struct GlidePanel: View {
     let model: ProbeModel
-    @State private var vision = false
+    var defaultVision = false
+    @State private var vision: Bool
+    init(model: ProbeModel, defaultVision: Bool = false) {
+        self.model = model
+        self.defaultVision = defaultVision
+        _vision = State(initialValue: defaultVision)
+    }
     @State private var command = "向下滚动"
     @State private var config = ModelAPIStore.load()
     @State private var speechConfig = SpeechAPIStore.load()
