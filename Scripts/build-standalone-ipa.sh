@@ -70,3 +70,5 @@ if [[ "${SKIP_TESTS:-}" != "1" ]]; then
 fi
 
 # build 78 speech trigger
+
+# build 78 fix trigger
