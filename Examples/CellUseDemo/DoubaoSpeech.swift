@@ -216,23 +216,16 @@ final class DoubaoSpeechSession: @unchecked Sendable {
                     return
                 }
                 if let text = DoubaoFrame.extractText(from: frame.payload) {
-                    lock.lock()
-                    latestText = text
-                    lock.unlock()
+                    lock.withLock { latestText = text }
                     onInterim?(text)
                 }
                 if frame.flags & 0x02 != 0 {
-                    lock.lock()
-                    let text = latestText
-                    lock.unlock()
+                    let text = lock.withLock { latestText }
                     succeed(text)
                     return
                 }
             } catch {
-                lock.lock()
-                let text = latestText
-                let wasFinished = finished
-                lock.unlock()
+                let (text, wasFinished) = lock.withLock { (latestText, finished) }
                 if wasFinished && !text.isEmpty {
                     succeed(text)
                 } else {
