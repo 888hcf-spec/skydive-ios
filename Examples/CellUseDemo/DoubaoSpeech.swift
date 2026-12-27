@@ -239,30 +239,27 @@ final class DoubaoSpeechSession: @unchecked Sendable {
     // 点按停止：发最后一包（负包），等末包取最终文本，15 秒超时。
     func finish() async throws -> String {
         stopCapture()
-        lock.lock()
-        finished = true
-        lock.unlock()
+        lock.withLock { finished = true }
         sendQueue.sync {
             let rest = pendingAudio
             pendingAudio = Data()
             sendAudioPacket(rest, flags: 0x02)
         }
-        lock.lock()
-        let early = terminal
-        lock.unlock()
+        let early = lock.withLock { terminal }
         if let early {
             cleanup()
             return try early.get().trimmingCharacters(in: .whitespacesAndNewlines)
         }
         let text = try await withCheckedThrowingContinuation { continuation in
-            lock.lock()
-            if let terminal {
-                lock.unlock()
-                continuation.resume(with: terminal)
+            let existing: Result<String, Error>? = lock.withLock {
+                if let terminal { return terminal }
+                finalContinuation = continuation
+                return nil
+            }
+            if let existing {
+                continuation.resume(with: existing)
                 return
             }
-            finalContinuation = continuation
-            lock.unlock()
             DispatchQueue.global().asyncAfter(deadline: .now() + 15) { [weak self] in
                 self?.fail(GlideError("豆包识别超时，请重试或直接打字。"))
             }
@@ -290,20 +287,22 @@ final class DoubaoSpeechSession: @unchecked Sendable {
     }
 
     private func succeed(_ text: String) {
-        lock.lock()
-        if terminal == nil { terminal = .success(text) }
-        let continuation = finalContinuation
-        finalContinuation = nil
-        lock.unlock()
+        let continuation: CheckedContinuation<String, Error>? = lock.withLock {
+            if terminal == nil { terminal = .success(text) }
+            let pending = finalContinuation
+            finalContinuation = nil
+            return pending
+        }
         continuation?.resume(returning: text)
     }
 
     private func fail(_ error: Error) {
-        lock.lock()
-        if terminal == nil { terminal = .failure(error) }
-        let continuation = finalContinuation
-        finalContinuation = nil
-        lock.unlock()
+        let continuation: CheckedContinuation<String, Error>? = lock.withLock {
+            if terminal == nil { terminal = .failure(error) }
+            let pending = finalContinuation
+            finalContinuation = nil
+            return pending
+        }
         continuation?.resume(throwing: error)
     }
 }
