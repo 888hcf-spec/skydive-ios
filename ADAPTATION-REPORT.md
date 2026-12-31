@@ -357,3 +357,50 @@ DoubaoRealtime.swift 与三处 Info.plist；其他模式与核心未动。
 版本 0.30.0，build 81 → 82。未真机验证：修正后能否建连
 （取决于 Hu 账号模型开通/额度）、握手状态捕获、工具回传后
 模型是否继续、音色可用性。
+
+补记（build 83）：全面复审 + 去文字模式 + 多厂商实时语音 + UI 融合。
+Hu 要求：复审全部自改代码修漏洞；新增 UI 与原 SwiftUI 融合；
+去掉文字模式，只留实时语音与 GPT 账号登录；实时语音兼容多厂商。
+
+审计修复（高/中优先项）：实时工具单轮上限 4、会话总动作上限 30、
+总时长上限 30 分钟、call_id 去重（原无上限可无限点击/计费）；
+工具执行校验画面帧龄 ≤1.5s 且无其他 agentRun 并发（原绕过）；
+swipe 起止点同 tap 范围（原可滑到系统手势区）；自定义地址只许
+https/wss（原明文 http/ws 可泄漏 Key/截图/录音）；开始同步置
+connecting 防双击重入；连接 15s 超时、session.closed 一律结束；
+字幕/播放队列/单包大小上限；JPEG 超 100KB 不发送；静音清残留
+音频；工具回传失败上抛；过期文案「实时语音仍需登录 ChatGPT」
+已改。未修（记录在案）：ProbeModel stop/agentRun 状态残留、
+DoubaoSpeech continuation 终局、VoiceInput 旧回调、配置按厂商
+分存、打包脚本符号链接校验——相关入口已随文字模式移除不可达，
+或属原版代码未动。
+
+去文字模式：开始页主按钮改为「开始实时语音」，设置只留
+「实时语音 API」一行（带当前厂商尾随值）；GlidePanel 只留本地
+一步指令（手机设置内部工具），语音输入/模型 API/语音识别入口
+移除；ModelProvider/SpeechProvider/VoiceInput/DoubaoSpeech 代码
+保留但 UI 不可达（豆包旧 Key 自动迁移沿用）。
+
+多厂商实时语音（设置选厂商填 Key 直接用，Key 只存钥匙串；
+统一会话界面与工具集/安全限制/确认弹窗）：
+- 豆包 SeedRealtime：保留 build 82 官方 PDF 核对修正。
+- OpenAI Realtime（GA）：wss api.openai.com/v1/realtime，
+  Bearer，session.update 嵌套 audio，24kHz，
+  response.output_audio.delta，function_call_output + response.create。
+- 通义千问 Qwen-Omni-Realtime：DashScope wss（可填业务空间
+  专属地址），Bearer，beta 式扁平 session.update，tools 嵌套
+  function，输入 16kHz/输出 24kHz，response.audio.delta。
+- Google Gemini Live：BidiGenerateContent，?key= 鉴权，
+  setup 首条，realtimeInput 16kHz，serverContent 24kHz，
+  toolCall/toolResponse，interrupted 停播。
+- 自定义：填 wss 地址 + Key，按 OpenAI Realtime 兼容协议。
+协议 2026-12-31 按各厂商官方文档核对；无各厂商 Key，
+全部未在线/真机验证（模型名、音色、图片帧格式、打断时序、
+工具回传后模型是否继续均待实测）。
+
+UI 融合：抽 SkydiveTheme（ink/blue/浅蓝渐变）与主/次胶囊
+样式（按原版主按钮/暂停键规格）；实时会话页套首页骨架
+（渐变背景、玻璃球、30pt 大标题、字幕白胶囊、按钮沉底、
+确认改 alert、说明收成小字）；开始页只留主胶囊 + ChatGPT
+文字链；GlidePanel 卡片色 indigo 改 blue。版本 0.30.0，
+build 82 → 83，Bundle ID 不变。

@@ -117,7 +117,7 @@ final class DoubaoSpeechSession: @unchecked Sendable {
         let endpoint = config.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let url = URL(string: endpoint.isEmpty
             ? SpeechProviderPreset.doubao.defaultBaseURL : endpoint),
-              url.scheme == "wss" || url.scheme == "ws" else {
+              url.scheme == "wss" else {
             throw GlideError("豆包服务地址无效，请在「语音识别 API」设置里检查。")
         }
         var request = URLRequest(url: url)

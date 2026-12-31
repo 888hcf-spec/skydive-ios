@@ -30,6 +30,14 @@ enum DoubaoRealtimeConfig {
     static let imageQuality: CGFloat = 0.75
     static let imageMaxBytes = 100_000
     static let imageMinInterval: TimeInterval = 1
+    // 安全上限（build 83 审计 H1）：单轮工具、会话总动作、总时长。
+    static let maxCallsPerFlush = 4
+    static let maxActionsPerSession = 30
+    static let maxSessionSeconds: TimeInterval = 1800
+    static let connectTimeoutSeconds: TimeInterval = 15
+    static let maxSubtitleChars = 2000
+    static let maxQueuedBuffers = 200
+    static let maxAudioDeltaBytes = 1_000_000
 }
 
 @MainActor @Observable
@@ -69,6 +77,10 @@ final class DoubaoRealtimeSession {
     private var lastImageAt = Date.distantPast
     private var closing = false
     private var sessionCreated = false
+    private(set) var config = RealtimeStore.load()
+    private var seenCallIDs: Set<String> = []
+    private var actionCount = 0
+    private var timeoutTask: Task<Void, Never>?
     private var wsDelegate: DoubaoWSDelegate?
     private var wsSession: URLSession?
 
@@ -76,14 +88,19 @@ final class DoubaoRealtimeSession {
 
     func start(model: ProbeModel) async {
         guard !active else { return }
+        // 同步置 connecting，防双击重入（审计 M3）。
+        phase = .connecting
         self.model = model
-        let apiKey = SpeechAPIStore.key(for: SpeechProviderPreset.doubao.id)
+        config = RealtimeStore.load()
+        let apiKey = RealtimeStore.key(for: config.kind)
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !apiKey.isEmpty else {
-            message = "尚未填写豆包 API Key，请先在「语音识别 API」设置里填好，并确认已在火山引擎开通豆包实时音视频通话模型。"
+        guard config.isComplete, !apiKey.isEmpty else {
+            phase = .idle
+            message = "尚未填好\(config.providerName)的 API Key，请先在「实时语音 API」设置里填好。"
             return
         }
         guard await AVAudioApplication.requestRecordPermission() else {
+            phase = .idle
             message = "麦克风权限被拒绝，请在「设置」里允许后再试。"
             return
         }
@@ -96,6 +113,9 @@ final class DoubaoRealtimeSession {
         message = ""
         lastErrorDetail = ""
         sessionCreated = false
+        seenCallIDs = []
+        actionCount = 0
+        lastImageAt = .distantPast
         phase = .connecting
         // 尝试恢复手机连接；连不上也允许纯语音对话，工具会如实报错。
         if !model.phoneReady {
@@ -104,12 +124,9 @@ final class DoubaoRealtimeSession {
         guard generation == id, phase == .connecting else { return }
         do {
             try activateAudio()
-            guard let url = URL(string: DoubaoRealtimeConfig.endpoint) else {
-                throw GlideError("豆包实时语音地址无效。")
+            guard let request = makeRequest(apiKey: apiKey) else {
+                throw GlideError("实时语音地址无效，只支持 wss 加密地址。")
             }
-            var request = URLRequest(url: url)
-            // 官方文档：请求头只需 X-Api-Key，无需 Resource/Request/Connect-Id。
-            request.setValue(apiKey, forHTTPHeaderField: "X-Api-Key")
             let delegate = DoubaoWSDelegate()
             delegate.onComplete = { [weak self] status, error in
                 Task { @MainActor [weak self] in
@@ -124,8 +141,20 @@ final class DoubaoRealtimeSession {
             self.socket = socket
             socket.resume()
             receiveTask = Task { [weak self] in await self?.receiveLoop(id) }
-            try await sendJSON(sessionCreateEvent())
+            try await sendJSON(startEvent())
             try startCapture()
+            // 连接超时 + 会话总时长上限（审计 M4/H1）。
+            timeoutTask?.cancel()
+            timeoutTask = Task { [weak self] in
+                try? await Task.sleep(for: .seconds(DoubaoRealtimeConfig.connectTimeoutSeconds))
+                guard let self, generation == id, active, !sessionCreated else { return }
+                fail(detail: "连接超时，服务端未确认会话。", stage: "会话建立前连接超时")
+            }
+            Task { [weak self] in
+                try? await Task.sleep(for: .seconds(DoubaoRealtimeConfig.maxSessionSeconds))
+                guard let self, generation == id, active else { return }
+                end(with: "已达单次会话时长上限，会话结束。")
+            }
         } catch {
             if generation == id {
                 fail(detail: Self.describe(error), stage: "启动失败")
@@ -136,9 +165,10 @@ final class DoubaoRealtimeSession {
     func stop() async {
         guard active else { return }
         closing = true
-        // 先发 session.close 等服务端回复再断开，最多等 2 秒。
-        try? await sendJSON(["type": "session.close"])
-        try? await Task.sleep(for: .seconds(2))
+        if config.kind == .doubao {
+            try? await sendJSON(["type": "session.close"])
+            try? await Task.sleep(for: .seconds(2))
+        }
         end(with: "会话已结束。")
     }
 
@@ -146,6 +176,8 @@ final class DoubaoRealtimeSession {
         guard active, muted != value else { return }
         muted = value
         let type = value ? "input_audio_mute.commit" : "input_audio_unmute.commit"
+        pendingAudio = Data()
+        guard config.kind == .doubao else { return }
         Task { [weak self] in try? await self?.sendJSON(["type": type]) }
     }
 
@@ -155,6 +187,8 @@ final class DoubaoRealtimeSession {
         receiveTask = nil
         flushTask?.cancel()
         flushTask = nil
+        timeoutTask?.cancel()
+        timeoutTask = nil
         stopCapture()
         stopPlayback()
         socket?.cancel(with: .goingAway, reason: nil)
@@ -169,10 +203,39 @@ final class DoubaoRealtimeSession {
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
     }
 
-    // MARK: - session.create 与工具定义
+    // MARK: - 各厂商连接与会话建立
 
-    private func sessionCreateEvent() -> [String: Any] {
-        let instructions = """
+    private func makeRequest(apiKey: String) -> URLRequest? {
+        let urlString: String
+        switch config.kind {
+        case .doubao:
+            urlString = DoubaoRealtimeConfig.endpoint
+        case .openai:
+            urlString = "wss://api.openai.com/v1/realtime?model=" + config.model
+        case .qwen:
+            urlString = config.customURL.isEmpty
+                ? "wss://dashscope.aliyuncs.com/api-ws/v1/realtime?model=" + config.model
+                : config.customURL
+        case .gemini:
+            urlString = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=" + apiKey
+        case .custom:
+            urlString = config.customURL
+        }
+        guard let url = URL(string: urlString), url.scheme == "wss" else { return nil }
+        var request = URLRequest(url: url)
+        switch config.kind {
+        case .doubao:
+            request.setValue(apiKey, forHTTPHeaderField: "X-Api-Key")
+        case .openai, .qwen, .custom:
+            request.setValue("Bearer " + apiKey, forHTTPHeaderField: "Authorization")
+        case .gemini:
+            break
+        }
+        return request
+    }
+
+    private var instructions: String {
+        """
         你是 Skydive 的 iPhone 操控助手，用中文与用户实时语音对话。
         你可以通过工具查看屏幕并操作这台 iPhone：observe_screen 查看画面，
         tap 点击，swipe 滑动，type_text 输入文字，wait 等待。
@@ -183,6 +246,9 @@ final class DoubaoRealtimeSession {
         情况停下来口头说明，让用户自己处理。type_text 只接受最多 32 个
         可打印 ASCII 字符。回复简短自然，执行完口头汇报结果。
         """
+    }
+
+    private func toolDefinitions() -> [[String: Any]] {
         func tool(_ name: String, _ description: String,
                   _ properties: [String: Any], _ required: [String]) -> [String: Any] {
             ["type": "function", "name": name, "description": description,
@@ -190,7 +256,7 @@ final class DoubaoRealtimeSession {
                             "required": required, "additionalProperties": false]]
         }
         let number: [String: Any] = ["type": "number", "minimum": 0, "maximum": 1]
-        let tools: [[String: Any]] = [
+        return [
             tool("observe_screen", "查看当前 iPhone 屏幕画面", [:], []),
             tool("tap", "点击屏幕归一化坐标",
                  ["x": number, "y": number], ["x", "y"]),
@@ -202,31 +268,98 @@ final class DoubaoRealtimeSession {
             tool("wait", "等待若干秒让界面稳定",
                  ["seconds": ["type": "number", "minimum": 0, "maximum": 2]], ["seconds"]),
         ]
-        return [
-            "type": "session.create",
-            "session": [
-                "model": DoubaoRealtimeConfig.model,
-                "instructions": instructions,
-                // 官方结构：format 为对象 {type, rate}；output.voice 必选；
-                // 输出 16bit 用 pcm_s16le（pcm 为 32bit）。tool_choice
-                // 官方未记载，不发送。video 声明与图片帧格式一致。
-                "audio": [
-                    "input": ["format": ["type": "pcm",
-                                         "rate": DoubaoRealtimeConfig.inputSampleRate]],
-                    "output": ["format": ["type": "pcm_s16le",
-                                          "rate": DoubaoRealtimeConfig.outputSampleRate],
-                               "voice": DoubaoRealtimeConfig.voice],
+    }
+
+    private func startEvent() -> [String: Any] {
+        let tools = toolDefinitions()
+        switch config.kind {
+        case .doubao:
+            return [
+                "type": "session.create",
+                "session": [
+                    "model": DoubaoRealtimeConfig.model,
+                    "instructions": instructions,
+                    "audio": [
+                        "input": ["format": ["type": "pcm",
+                                             "rate": DoubaoRealtimeConfig.inputSampleRate]],
+                        "output": ["format": ["type": "pcm_s16le",
+                                              "rate": DoubaoRealtimeConfig.outputSampleRate],
+                                   "voice": DoubaoRealtimeConfig.voice],
+                    ],
+                    "video": ["frame_format": "JPEG", "frame_rate": 2],
+                    "tools": tools,
                 ],
-                "video": ["frame_format": "JPEG", "frame_rate": 2],
-                "tools": tools,
-            ],
-        ]
+            ]
+        case .openai, .custom:
+            return [
+                "type": "session.update",
+                "session": [
+                    "type": "realtime",
+                    "model": config.model,
+                    "instructions": instructions,
+                    "output_modalities": ["audio"],
+                    "audio": [
+                        "input": ["format": ["type": "audio/pcm", "rate": 24000],
+                                  "turn_detection": ["type": "server_vad",
+                                                     "interrupt_response": true]],
+                        "output": ["format": ["type": "audio/pcm", "rate": 24000],
+                                   "voice": "marin"],
+                    ],
+                    "tools": tools,
+                    "tool_choice": "auto",
+                ],
+            ]
+        case .qwen:
+            // 通义保留 OpenAI beta 式扁平结构，tools 为嵌套 function。
+            let nested = tools.map { tool -> [String: Any] in
+                ["type": "function",
+                 "function": ["name": tool["name"] ?? "",
+                              "description": tool["description"] ?? "",
+                              "parameters": tool["parameters"] ?? [:]]]
+            }
+            return [
+                "type": "session.update",
+                "session": [
+                    "modalities": ["text", "audio"],
+                    "voice": "Tina",
+                    "instructions": instructions,
+                    "input_audio_format": "pcm",
+                    "output_audio_format": "pcm",
+                    "turn_detection": ["type": "server_vad",
+                                       "threshold": 0.5,
+                                       "silence_duration_ms": 800],
+                    "tools": nested,
+                ],
+            ]
+        case .gemini:
+            let declarations = tools.map { tool -> [String: Any] in
+                ["name": tool["name"] ?? "",
+                 "description": tool["description"] ?? "",
+                 "parameters": tool["parameters"] ?? [:]]
+            }
+            return [
+                "setup": [
+                    "model": "models/" + config.model,
+                    "generationConfig": [
+                        "responseModalities": ["AUDIO"],
+                        "speechConfig": ["voiceConfig":
+                            ["prebuiltVoiceConfig": ["voiceName": "Puck"]]],
+                    ],
+                    "systemInstruction": ["parts": [["text": instructions]]],
+                    "tools": [["functionDeclarations": declarations]],
+                    "inputAudioTranscription": [:] as [String: Any],
+                    "outputAudioTranscription": [:] as [String: Any],
+                ],
+            ]
+        }
     }
 
     private func sendJSON(_ object: [String: Any]) async throws {
         guard let socket else { throw GlideError("豆包实时语音连接已断开。") }
         var object = object
-        if object["event_id"] == nil { object["event_id"] = UUID().uuidString }
+        if config.kind == .doubao && object["event_id"] == nil {
+            object["event_id"] = UUID().uuidString
+        }
         let data = try JSONSerialization.data(withJSONObject: object)
         try await socket.send(.string(String(decoding: data, as: UTF8.self)))
     }
@@ -246,9 +379,12 @@ final class DoubaoRealtimeSession {
                 @unknown default: continue
                 }
                 guard let root = try? JSONSerialization.jsonObject(with: Data(text.utf8))
-                        as? [String: Any],
-                      let type = root["type"] as? String else { continue }
-                handle(root, type: type)
+                        as? [String: Any] else { continue }
+                if config.kind == .gemini {
+                    handleGemini(root)
+                } else if let type = root["type"] as? String {
+                    handle(root, type: type)
+                }
             } catch {
                 if generation == id && !closing {
                     fail(detail: Self.describe(error), stage: sessionCreated
@@ -272,8 +408,7 @@ final class DoubaoRealtimeSession {
     }
 
     private func fail(detail: String, stage: String) {
-        let text = stage + "：" + detail
-            + " 请确认已在火山引擎开通「豆包实时音视频通话模型」且账户有分钟额度，API Key 与语音识别 API 里同一把。"
+        let text = stage + "：" + detail + " " + config.kind.hint
         lastErrorDetail = text
         end(with: text)
     }
@@ -295,18 +430,21 @@ final class DoubaoRealtimeSession {
 
     private func handle(_ root: [String: Any], type: String) {
         switch type {
-        case "session.created":
+        case "session.created", "session.updated":
             sessionCreated = true
             if phase == .connecting { phase = .listening }
             message = model?.phoneReady == true
                 ? "已连接，切换到目标 App 后直接说话即可。"
                 : "已连接。手机控制未就绪，先完成配对连接才能操作屏幕。"
         case "session.closed":
-            if closing { end(with: "会话已结束。") }
+            end(with: closing ? "会话已结束。" : "服务端已关闭会话。")
+        case "input_audio_buffer.speech_started":
+            stopPlayback()
+            if phase == .speaking { phase = .listening }
         case "response.created":
             assistantSubtitle = ""
             if phase == .listening { phase = .speaking }
-        case "response.output_audio.delta":
+        case "response.output_audio.delta", "response.audio.delta":
             if let delta = root["delta"] as? String,
                let audio = Data(base64Encoded: delta) {
                 play(audio)
@@ -325,7 +463,9 @@ final class DoubaoRealtimeSession {
                 let callID = item["call_id"] as? String ?? UUID().uuidString
                 let name = item["name"] as? String ?? ""
                 let arguments = item["arguments"] as? String ?? "{}"
-                if !name.isEmpty {
+                if !name.isEmpty && !seenCallIDs.contains(callID)
+                    && pendingCalls.count < DoubaoRealtimeConfig.maxCallsPerFlush {
+                    seenCallIDs.insert(callID)
                     pendingCalls.append((callID, name, arguments))
                 }
             }
@@ -344,13 +484,81 @@ final class DoubaoRealtimeSession {
         default:
             // ASR/回复字幕只做界面展示，不驱动播放状态。
             if type.contains("input_audio_transcription") {
-                if let delta = root["delta"] as? String { userSubtitle += delta }
+                if let delta = root["delta"] as? String {
+                    userSubtitle = String((userSubtitle + delta)
+                        .suffix(DoubaoRealtimeConfig.maxSubtitleChars))
+                }
                 if let transcript = root["transcript"] as? String { userSubtitle = transcript }
             } else if type.contains("transcript") || type.contains("output_text") {
-                if let delta = root["delta"] as? String { assistantSubtitle += delta }
+                if let delta = root["delta"] as? String {
+                    assistantSubtitle = String((assistantSubtitle + delta)
+                        .suffix(DoubaoRealtimeConfig.maxSubtitleChars))
+                }
                 if let transcript = root["transcript"] as? String { assistantSubtitle = transcript }
                 if let text = root["text"] as? String { assistantSubtitle = text }
             }
+        }
+    }
+
+    private func handleGemini(_ root: [String: Any]) {
+        if root["setupComplete"] != nil {
+            sessionCreated = true
+            if phase == .connecting { phase = .listening }
+            message = model?.phoneReady == true
+                ? "已连接，切换到目标 App 后直接说话即可。"
+                : "已连接。手机控制未就绪，先完成配对连接才能操作屏幕。"
+            return
+        }
+        if let content = root["serverContent"] as? [String: Any] {
+            if content["interrupted"] as? Bool == true {
+                stopPlayback()
+                if phase == .speaking { phase = .listening }
+            }
+            if let turn = content["modelTurn"] as? [String: Any],
+               let parts = turn["parts"] as? [[String: Any]] {
+                for part in parts {
+                    if let inline = part["inlineData"] as? [String: Any],
+                       let data = inline["data"] as? String,
+                       let audio = Data(base64Encoded: data) {
+                        play(audio)
+                    }
+                }
+            }
+            if let input = content["inputTranscription"] as? [String: Any],
+               let text = input["text"] as? String {
+                userSubtitle = String((userSubtitle + text)
+                    .suffix(DoubaoRealtimeConfig.maxSubtitleChars))
+            }
+            if let output = content["outputTranscription"] as? [String: Any],
+               let text = output["text"] as? String {
+                assistantSubtitle = String((assistantSubtitle + text)
+                    .suffix(DoubaoRealtimeConfig.maxSubtitleChars))
+            }
+            if content["turnComplete"] as? Bool == true {
+                flushToolCalls()
+                if phase == .speaking && scheduledBuffers == 0 { phase = .listening }
+            }
+            return
+        }
+        if let call = root["toolCall"] as? [String: Any],
+           let calls = call["functionCalls"] as? [[String: Any]] {
+            for item in calls {
+                let callID = item["id"] as? String ?? UUID().uuidString
+                let name = item["name"] as? String ?? ""
+                let args = item["args"] as? [String: Any] ?? [:]
+                let data = (try? JSONSerialization.data(withJSONObject: args)) ?? Data()
+                if !name.isEmpty && !seenCallIDs.contains(callID)
+                    && pendingCalls.count < DoubaoRealtimeConfig.maxCallsPerFlush {
+                    seenCallIDs.insert(callID)
+                    pendingCalls.append((callID, name,
+                                         String(decoding: data, as: UTF8.self)))
+                }
+            }
+            if !pendingCalls.isEmpty { scheduleFlushFallback() }
+            return
+        }
+        if root["goAway"] != nil {
+            end(with: "服务端即将关闭会话，会话结束。")
         }
     }
 
@@ -378,19 +586,57 @@ final class DoubaoRealtimeSession {
             // 官方结构：items 数组回传（role=tool、原 call_id、input_text），
             // 并行调用聚合后一次性回传；回传后模型自行继续回复，
             // 官方未记载 response.create，不发送。
-            var items: [[String: Any]] = []
+            var results: [(callID: String, name: String, text: String)] = []
             for call in calls {
-                let result = await executeTool(name: call.name, arguments: call.arguments)
+                let result: String
+                if actionCount >= DoubaoRealtimeConfig.maxActionsPerSession {
+                    result = "已达本次会话动作上限，未执行。请结束会话后重新开始。"
+                } else {
+                    actionCount += 1
+                    result = await executeTool(name: call.name, arguments: call.arguments)
+                }
                 guard generation == id, active else { return }
-                items.append([
-                    "call_id": call.callID,
-                    "role": "tool",
-                    "content": [["type": "input_text", "text": result]],
-                ])
+                results.append((call.callID, call.name, result))
             }
             guard generation == id, active else { return }
-            try? await sendJSON(["type": "conversation.item.create", "items": items])
+            do {
+                try await returnToolResults(results)
+            } catch {
+                message = "工具结果回传失败：" + error.localizedDescription
+            }
+            if actionCount >= DoubaoRealtimeConfig.maxActionsPerSession {
+                end(with: "已达本次会话动作上限，会话结束。")
+                return
+            }
             if phase == .executing { phase = .listening }
+        }
+    }
+
+    private func returnToolResults(
+        _ results: [(callID: String, name: String, text: String)]) async throws {
+        switch config.kind {
+        case .doubao:
+            let items = results.map { result -> [String: Any] in
+                ["call_id": result.callID, "role": "tool",
+                 "content": [["type": "input_text", "text": result.text]]]
+            }
+            try await sendJSON(["type": "conversation.item.create", "items": items])
+        case .openai, .qwen, .custom:
+            for result in results {
+                try await sendJSON([
+                    "type": "conversation.item.create",
+                    "item": ["type": "function_call_output",
+                             "call_id": result.callID,
+                             "output": result.text],
+                ])
+            }
+            try await sendJSON(["type": "response.create"])
+        case .gemini:
+            let responses = results.map { result -> [String: Any] in
+                ["id": result.callID, "name": result.name,
+                 "response": ["result": result.text]]
+            }
+            try await sendJSON(["toolResponse": ["functionResponses": responses]])
         }
     }
 
@@ -427,7 +673,9 @@ final class DoubaoRealtimeSession {
             action = .tap(x: x, y: y)
         case "swipe":
             if let fromX = args["from_x"] as? Double, let fromY = args["from_y"] as? Double,
-               let toX = args["to_x"] as? Double, let toY = args["to_y"] as? Double {
+               let toX = args["to_x"] as? Double, let toY = args["to_y"] as? Double,
+               (0.02...0.98).contains(fromX), (0.02...0.98).contains(toX),
+               (0.06...0.94).contains(fromY), (0.06...0.94).contains(toY) {
                 action = .swipe(fromX: fromX, fromY: fromY, toX: toX, toY: toY, duration: 0.5)
             } else if let direction = args["direction"] as? String,
                       direction == "up" || direction == "down" {
@@ -450,9 +698,13 @@ final class DoubaoRealtimeSession {
         guard model.backgrounded else {
             return "Skydive 还在前台，未执行。请让用户切换到目标 App 后再操作。"
         }
+        guard model.agentRun == nil else {
+            return "已有其他操控任务在运行，未执行。"
+        }
         guard let frame = model.latestFrame,
-              frame.metadata.orientation == .portrait else {
-            return "屏幕画面未就绪或不是竖屏，未执行。"
+              frame.metadata.orientation == .portrait,
+              Date().timeIntervalSince(frame.metadata.receivedAt) <= 1.5 else {
+            return "屏幕画面未就绪、不是竖屏或已过期，未执行。"
         }
         let width = frame.image.width
         let height = frame.image.height
@@ -480,17 +732,31 @@ final class DoubaoRealtimeSession {
     private func sendScreenFrame() async -> Bool {
         guard let model, model.session != nil,
               let frame = model.latestFrame,
-              frame.metadata.orientation == .portrait else { return false }
+              frame.metadata.orientation == .portrait,
+              Date().timeIntervalSince(frame.metadata.receivedAt) <= 1.5
+        else { return false }
         let now = Date()
         guard now.timeIntervalSince(lastImageAt) >= DoubaoRealtimeConfig.imageMinInterval
         else { return false }
         guard let jpeg = Self.jpegData(frame.image) else { return false }
-        lastImageAt = now
+        let base64 = jpeg.base64EncodedString()
         do {
-            try await sendJSON([
-                "type": "input_image_buffer.append",
-                "image": jpeg.base64EncodedString(),
-            ])
+            switch config.kind {
+            case .doubao, .qwen:
+                try await sendJSON(["type": "input_image_buffer.append",
+                                    "image": base64])
+            case .gemini:
+                try await sendJSON(["realtimeInput": ["video":
+                    ["data": base64, "mimeType": "image/jpeg"]]])
+            case .openai, .custom:
+                try await sendJSON([
+                    "type": "conversation.item.create",
+                    "item": ["type": "message", "role": "user",
+                             "content": [["type": "input_image",
+                                          "image_url": "data:image/jpeg;base64," + base64]]],
+                ])
+            }
+            lastImageAt = now
             return true
         } catch {
             return false
@@ -510,7 +776,11 @@ final class DoubaoRealtimeSession {
             let renderer = UIGraphicsImageRenderer(size: size)
             image = renderer.image { _ in image.draw(in: CGRect(origin: .zero, size: size)) }
         }
-        return image.jpegData(compressionQuality: 0.5)
+        if let data = image.jpegData(compressionQuality: 0.5),
+           data.count <= DoubaoRealtimeConfig.imageMaxBytes {
+            return data
+        }
+        return nil
     }
 
     // MARK: - 音频采集与播放
@@ -528,16 +798,16 @@ final class DoubaoRealtimeSession {
         let inputFormat = input.outputFormat(forBus: 0)
         guard let outputFormat = AVAudioFormat(
                 commonFormat: .pcmFormatInt16,
-                sampleRate: Double(DoubaoRealtimeConfig.inputSampleRate),
+                sampleRate: Double(config.kind.inputSampleRate),
                 channels: 1, interleaved: true),
               let converter = AVAudioConverter(from: inputFormat, to: outputFormat) else {
-            throw GlideError("无法准备 16kHz 录音格式，请重试。")
+            throw GlideError("无法准备录音格式，请重试。")
         }
         nonisolated(unsafe) let capturedConverter = converter
         nonisolated(unsafe) let capturedFormat = outputFormat
         input.installTap(onBus: 0, bufferSize: 1024, format: inputFormat) { [weak self] buffer, _ in
             guard let self else { return }
-            let ratio = Double(DoubaoRealtimeConfig.inputSampleRate) / buffer.format.sampleRate
+            let ratio = Double(config.kind.inputSampleRate) / buffer.format.sampleRate
             let capacity = AVAudioFrameCount(Double(buffer.frameLength) * ratio) + 1024
             guard let converted = AVAudioPCMBuffer(pcmFormat: capturedFormat,
                                                    frameCapacity: capacity) else { return }
@@ -573,13 +843,25 @@ final class DoubaoRealtimeSession {
     private func enqueueInput(_ data: Data) async {
         guard active, !muted else { return }
         pendingAudio.append(data)
-        while pendingAudio.count >= DoubaoRealtimeConfig.inputPacketBytes {
-            let packet = Data(pendingAudio.prefix(DoubaoRealtimeConfig.inputPacketBytes))
-            pendingAudio.removeFirst(DoubaoRealtimeConfig.inputPacketBytes)
-            try? await sendJSON([
-                "type": "input_audio_buffer.append",
-                "audio": packet.base64EncodedString(),
-            ])
+        let packetBytes = config.kind.inputSampleRate / 50 * 2
+        while pendingAudio.count >= packetBytes {
+            let packet = Data(pendingAudio.prefix(packetBytes))
+            pendingAudio.removeFirst(packetBytes)
+            do {
+                if config.kind == .gemini {
+                    try await sendJSON(["realtimeInput": ["audio":
+                        ["data": packet.base64EncodedString(),
+                         "mimeType": "audio/pcm;rate=16000"]]])
+                } else {
+                    try await sendJSON([
+                        "type": "input_audio_buffer.append",
+                        "audio": packet.base64EncodedString(),
+                    ])
+                }
+            } catch {
+                message = "音频发送失败：" + error.localizedDescription
+                return
+            }
         }
     }
 
@@ -594,7 +876,9 @@ final class DoubaoRealtimeSession {
     }
 
     private func play(_ audio: Data) {
-        guard audio.count >= 2 else { return }
+        guard audio.count >= 2,
+              audio.count <= DoubaoRealtimeConfig.maxAudioDeltaBytes,
+              scheduledBuffers < DoubaoRealtimeConfig.maxQueuedBuffers else { return }
         if !playbackReady {
             guard let format = AVAudioFormat(
                     commonFormat: .pcmFormatInt16,
@@ -651,82 +935,113 @@ final class DoubaoWSDelegate: NSObject, URLSessionWebSocketDelegate, @unchecked 
     }
 }
 
-// MARK: - 实时会话界面
+// MARK: - 实时会话界面（与首页同一骨架：渐变背景、玻璃球、大标题、胶囊按钮）
 
-struct DoubaoRealtimeView: View {
+struct RealtimeVoiceView: View {
     let model: ProbeModel
     @State private var session = DoubaoRealtimeSession()
     @State private var confirmStart = false
-    @State private var showSpeechSettings = false
+    @State private var showSettings = false
+    @State private var config = RealtimeStore.load()
     @Environment(\.dismiss) private var dismiss
-
-    private var hasKey: Bool {
-        !SpeechAPIStore.key(for: SpeechProviderPreset.doubao.id)
-            .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-    }
 
     var body: some View {
         NavigationStack {
-            VStack(alignment: .leading, spacing: 16) {
-                Label(session.phase.rawValue,
-                      systemImage: session.active ? "waveform.circle.fill" : "waveform.circle")
-                    .font(.title3.bold())
+            VStack(spacing: 0) {
+                SkydiveBloom(size: 120, listening: session.active, visible: true)
+                    .padding(.top, 24)
+                Text(session.phase.rawValue)
+                    .font(.system(size: 30, weight: .bold)).tracking(-0.9)
+                    .padding(.top, 20)
+                    .contentTransition(.opacity)
+                    .animation(.easeInOut(duration: 0.2), value: session.phase)
+                Text(config.providerName + " · 实时语音")
+                    .font(.body).foregroundStyle(SkydiveTheme.ink.opacity(0.73))
+                    .padding(.top, 8)
                 if !session.userSubtitle.isEmpty {
-                    Text("你：" + session.userSubtitle).foregroundStyle(.secondary)
+                    Text(session.userSubtitle)
+                        .font(.subheadline)
+                        .padding(.horizontal, 16).padding(.vertical, 10)
+                        .background(.white.opacity(0.85), in: Capsule())
+                        .padding(.top, 18)
                 }
                 if !session.assistantSubtitle.isEmpty {
-                    Text("豆包：" + session.assistantSubtitle)
+                    Text(session.assistantSubtitle)
+                        .font(.subheadline).foregroundStyle(SkydiveTheme.blue)
+                        .padding(.horizontal, 16).padding(.vertical, 10)
+                        .background(.white.opacity(0.85), in: Capsule())
+                        .padding(.top, 10)
                 }
                 if !session.message.isEmpty {
-                    Text(session.message).font(.subheadline).foregroundStyle(.secondary)
+                    Text(session.message)
+                        .font(.subheadline)
+                        .foregroundStyle(SkydiveTheme.ink.opacity(0.73))
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: 320)
+                        .padding(.top, 14)
                 }
                 if !session.lastErrorDetail.isEmpty && !session.active {
-                    Text("错误详情：" + session.lastErrorDetail)
+                    Text(session.lastErrorDetail)
                         .font(.footnote).foregroundStyle(.red)
+                        .multilineTextAlignment(.center)
                         .textSelection(.enabled)
+                        .frame(maxWidth: 320)
+                        .padding(.top, 10)
                 }
-                Text("豆包实时语音是实时对话模式：边说边听，可随时打断。开始后把屏幕画面和麦克风发给火山引擎，按分钟计费（约 0.2 元/分钟）；需在火山引擎开通「豆包实时音视频通话模型」并确认账户有分钟额度（未开通/无额度服务端会直接拒绝连接），用语音识别 API 里同一把豆包 API Key。切换到目标 App 后说话即可操控，回到这里可结束。")
-                    .font(.footnote).foregroundStyle(.secondary)
-                if !hasKey && !session.active {
+                Spacer(minLength: 24)
+                if !config.isComplete && !session.active {
                     Button {
-                        showSpeechSettings = true
+                        showSettings = true
                     } label: {
-                        Label("先填豆包 API Key", systemImage: "key")
-                            .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.borderedProminent).controlSize(.large)
-                    Text("在「语音识别 API」设置里选豆包（火山引擎）填 API Key，并确认已开通实时音视频通话模型。")
-                        .font(.footnote).foregroundStyle(.secondary)
+                        HStack(spacing: 10) {
+                            Image(systemName: "key").font(.title3.weight(.semibold))
+                            Text("先填 API Key")
+                        }.primaryCapsule()
+                    }.buttonStyle(.plain)
+                    Text(config.kind.hint)
+                        .font(.footnote)
+                        .foregroundStyle(SkydiveTheme.ink.opacity(0.67))
+                        .multilineTextAlignment(.center)
+                        .padding(.top, 14)
                 } else if session.active {
-                    HStack(spacing: 12) {
-                        Button {
-                            session.setMuted(!session.muted)
-                        } label: {
-                            Label(session.muted ? "取消静音" : "静音",
-                                  systemImage: session.muted ? "mic.slash.fill" : "mic.fill")
-                        }
-                        .buttonStyle(.bordered)
-                        Button(role: .destructive) {
-                            Task { await session.stop() }
-                        } label: {
-                            Label("结束会话", systemImage: "stop.fill")
-                                .frame(maxWidth: .infinity)
-                        }
-                        .buttonStyle(.borderedProminent).controlSize(.large)
-                    }
+                    Button {
+                        Task { await session.stop() }
+                    } label: {
+                        HStack(spacing: 10) {
+                            Image(systemName: "stop.fill")
+                            Text("结束会话")
+                        }.primaryCapsule(destructive: true)
+                    }.buttonStyle(.plain)
+                    Button {
+                        session.setMuted(!session.muted)
+                    } label: {
+                        Label(session.muted ? "取消静音" : "静音",
+                              systemImage: session.muted ? "mic.slash.fill" : "mic.fill")
+                            .secondaryCapsule()
+                    }.buttonStyle(.plain).padding(.top, 14)
                 } else {
                     Button {
                         confirmStart = true
                     } label: {
-                        Label("开始豆包实时语音", systemImage: "waveform")
-                            .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.borderedProminent).controlSize(.large)
+                        HStack(spacing: 10) {
+                            Image(systemName: "waveform").font(.title3.weight(.semibold))
+                            Text("开始实时语音")
+                        }.primaryCapsule()
+                    }.buttonStyle(.plain)
+                    Text("边说边听，可随时打断。开始后切到目标 App 直接说话。")
+                        .font(.footnote)
+                        .foregroundStyle(SkydiveTheme.ink.opacity(0.67))
+                        .padding(.top, 14)
                 }
-                Spacer()
+                Color.clear.frame(height: 24)
             }
-            .padding()
-            .navigationTitle("豆包实时语音")
+            .padding(.horizontal, 24)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(SkydiveTheme.background.ignoresSafeArea())
+            .foregroundStyle(SkydiveTheme.ink)
+            .tint(SkydiveTheme.blue)
+            .preferredColorScheme(.light)
+            .navigationTitle("实时语音")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 Button("完成") {
@@ -734,18 +1049,20 @@ struct DoubaoRealtimeView: View {
                     dismiss()
                 }
             }
-            .confirmationDialog("开始豆包实时语音？", isPresented: $confirmStart,
-                                titleVisibility: .visible) {
-                Button("开始并切换 App") {
+            .alert("开始实时语音？", isPresented: $confirmStart) {
+                Button("开始") {
                     Task { await session.start(model: model) }
                 }
+                Button("取消", role: .cancel) {}
             } message: {
-                Text("会话期间屏幕画面和麦克风会发给火山引擎，豆包可点击、滑动和输入。绝不让它发送、付款、删除或处理密码验证码，这类操作请自己完成。")
+                Text("会话期间屏幕画面和麦克风会发给\(config.providerName)，它可点击、滑动和输入。发送、付款、删除、密码验证码这类操作请自己完成。")
             }
-            .sheet(isPresented: $showSpeechSettings) {
+            .sheet(isPresented: $showSettings, onDismiss: {
+                config = RealtimeStore.load()
+            }) {
                 NavigationStack {
-                    SpeechProviderSettings()
-                        .toolbar { Button("完成") { showSpeechSettings = false } }
+                    RealtimeProviderSettings()
+                        .toolbar { Button("完成") { showSettings = false } }
                 }
             }
             .onDisappear {

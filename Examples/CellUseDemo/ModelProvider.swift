@@ -43,7 +43,7 @@ struct ModelAPIConfig: Sendable {
         guard !base.isEmpty else { return nil }
         let full = base.hasSuffix("/chat/completions") ? base : base + "/chat/completions"
         guard let url = URL(string: full),
-              let scheme = url.scheme, scheme == "https" || scheme == "http",
+              let scheme = url.scheme, scheme == "https",
               url.host != nil else { return nil }
         return url
     }
@@ -197,7 +197,7 @@ struct ModelProviderSettings: View {
                     status = ""
                 }
             } footer: {
-                Text("这是文字指令模式的模型接口，最多执行 3 步。实时语音仍需登录 ChatGPT 账号，DeepSeek 等厂商没有兼容的实时语音接口。")
+                Text("此设置已停用（build 83 起移除文字模式），实时语音请用「实时语音 API」设置。")
             }
             Section("接口配置") {
                 TextField("Base URL", text: $baseURL)

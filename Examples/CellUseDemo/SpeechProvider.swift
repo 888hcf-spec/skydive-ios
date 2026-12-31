@@ -59,7 +59,7 @@ struct SpeechAPIConfig: Sendable {
         guard !base.isEmpty else { return nil }
         let full = base.hasSuffix("/audio/transcriptions") ? base : base + "/audio/transcriptions"
         guard let url = URL(string: full),
-              let scheme = url.scheme, scheme == "https" || scheme == "http",
+              let scheme = url.scheme, scheme == "https",
               url.host != nil else { return nil }
         return url
     }
