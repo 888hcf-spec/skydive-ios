@@ -332,3 +332,28 @@ main、配对协议、隧道执行层、屏幕获取、点击滑动、ChatGPT
 build 80 → 81。未真机验证：旧 VPN 配置移除是否需系统
 确认、签名身份变化时 Keychain 配对项能否删除、路由分类
 在真机上的命中情况。
+
+补记（build 82）：豆包实时语音连接中断诊断与协议字段修正。
+Hu 真机 build 81 点开始后立即「已结束：连接中断」，真实原因被
+receiveLoop 通用文案吞掉。按官方 PDF（Doubao-Seed-Realtime-1.0）
+逐项核对：请求路径与仅 X-Api-Key 请求头、model 1.3.0.0 原本
+正确；不符之处修正——audio format 应为对象 {type, rate}
+（原发字符串 + sample_rate），输入 pcm/16000、输出须
+pcm_s16le/24000（pcm 为 32bit）；audio.output.voice 为必选
+（原缺失，补官方示例音色 zh_female_vv_jupiter_bigtts）；
+tool_choice 官方未记载已删除；补 video {frame_format: JPEG,
+frame_rate: 2} 声明与图片帧一致；工具下行
+response.function_call_arguments.done 为 items 数组（原按顶层
+call_id/name 解析），回传 conversation.item.create 亦为 items
+数组聚合一次性回传（原发单数 item），删除官方未记载的
+response.create；助手字幕事件 response.output_text.delta
+原未命中已补；上行事件补可选 event_id。诊断可见：URLSession
+delegate 捕获握手 HTTP 状态（401=Key 无效/未开通、403=无
+权限/未开通、404=地址问题、429=限流）与连接错误域/码，服务端
+error 事件显示错误码+原文，区分 session.created 前被拒绝与
+建立后中断，界面保留最近错误详情可选中截图；开始前文案引导
+开通「豆包实时音视频通话模型」并确认分钟额度。只改
+DoubaoRealtime.swift 与三处 Info.plist；其他模式与核心未动。
+版本 0.30.0，build 81 → 82。未真机验证：修正后能否建连
+（取决于 Hu 账号模型开通/额度）、握手状态捕获、工具回传后
+模型是否继续、音色可用性。

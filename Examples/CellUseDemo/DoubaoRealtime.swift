@@ -17,6 +17,8 @@ import UIKit
 enum DoubaoRealtimeConfig {
     static let endpoint = "wss://openspeech.bytedance.com/api/v3/seedrealtime"
     static let model = "1.3.0.0"
+    // audio.output.voice 为官方必选字段，取官方示例音色。
+    static let voice = "zh_female_vv_jupiter_bigtts"
     // 采样率集中标注：输入 PCM 16kHz（与豆包识别采集一致，可复用
     // 16k 重采样路径），输出 PCM 24kHz，均为 16bit 单声道。
     static let inputSampleRate = 16000
@@ -45,6 +47,8 @@ final class DoubaoRealtimeSession {
     private(set) var userSubtitle = ""
     private(set) var assistantSubtitle = ""
     private(set) var message = ""
+    // 最近一次错误详情（握手 HTTP 状态/服务端错误码原文），保留供截图排障。
+    private(set) var lastErrorDetail = ""
     private(set) var muted = false
     var active: Bool { phase != .idle && phase != .ended }
 
@@ -64,6 +68,9 @@ final class DoubaoRealtimeSession {
     private var flushTask: Task<Void, Never>?
     private var lastImageAt = Date.distantPast
     private var closing = false
+    private var sessionCreated = false
+    private var wsDelegate: DoubaoWSDelegate?
+    private var wsSession: URLSession?
 
     // MARK: - 会话生命周期
 
@@ -87,6 +94,8 @@ final class DoubaoRealtimeSession {
         userSubtitle = ""
         assistantSubtitle = ""
         message = ""
+        lastErrorDetail = ""
+        sessionCreated = false
         phase = .connecting
         // 尝试恢复手机连接；连不上也允许纯语音对话，工具会如实报错。
         if !model.phoneReady {
@@ -99,8 +108,19 @@ final class DoubaoRealtimeSession {
                 throw GlideError("豆包实时语音地址无效。")
             }
             var request = URLRequest(url: url)
+            // 官方文档：请求头只需 X-Api-Key，无需 Resource/Request/Connect-Id。
             request.setValue(apiKey, forHTTPHeaderField: "X-Api-Key")
-            let socket = URLSession.shared.webSocketTask(with: request)
+            let delegate = DoubaoWSDelegate()
+            delegate.onComplete = { [weak self] status, error in
+                Task { @MainActor [weak self] in
+                    self?.handshakeFailed(id: id, status: status, error: error)
+                }
+            }
+            wsDelegate = delegate
+            let wsSession = URLSession(configuration: .default, delegate: delegate,
+                                       delegateQueue: nil)
+            self.wsSession = wsSession
+            let socket = wsSession.webSocketTask(with: request)
             self.socket = socket
             socket.resume()
             receiveTask = Task { [weak self] in await self?.receiveLoop(id) }
@@ -108,7 +128,7 @@ final class DoubaoRealtimeSession {
             try startCapture()
         } catch {
             if generation == id {
-                end(with: "豆包实时语音启动失败：" + error.localizedDescription)
+                fail(detail: Self.describe(error), stage: "启动失败")
             }
         }
     }
@@ -139,6 +159,9 @@ final class DoubaoRealtimeSession {
         stopPlayback()
         socket?.cancel(with: .goingAway, reason: nil)
         socket = nil
+        wsSession?.invalidateAndCancel()
+        wsSession = nil
+        wsDelegate = nil
         pendingCalls = []
         pendingAudio = Data()
         phase = .ended
@@ -184,20 +207,26 @@ final class DoubaoRealtimeSession {
             "session": [
                 "model": DoubaoRealtimeConfig.model,
                 "instructions": instructions,
+                // 官方结构：format 为对象 {type, rate}；output.voice 必选；
+                // 输出 16bit 用 pcm_s16le（pcm 为 32bit）。tool_choice
+                // 官方未记载，不发送。video 声明与图片帧格式一致。
                 "audio": [
-                    "input": ["format": "pcm",
-                              "sample_rate": DoubaoRealtimeConfig.inputSampleRate],
-                    "output": ["format": "pcm",
-                               "sample_rate": DoubaoRealtimeConfig.outputSampleRate],
+                    "input": ["format": ["type": "pcm",
+                                         "rate": DoubaoRealtimeConfig.inputSampleRate]],
+                    "output": ["format": ["type": "pcm_s16le",
+                                          "rate": DoubaoRealtimeConfig.outputSampleRate],
+                               "voice": DoubaoRealtimeConfig.voice],
                 ],
+                "video": ["frame_format": "JPEG", "frame_rate": 2],
                 "tools": tools,
-                "tool_choice": "auto",
             ],
         ]
     }
 
     private func sendJSON(_ object: [String: Any]) async throws {
         guard let socket else { throw GlideError("豆包实时语音连接已断开。") }
+        var object = object
+        if object["event_id"] == nil { object["event_id"] = UUID().uuidString }
         let data = try JSONSerialization.data(withJSONObject: object)
         try await socket.send(.string(String(decoding: data, as: UTF8.self)))
     }
@@ -222,16 +251,52 @@ final class DoubaoRealtimeSession {
                 handle(root, type: type)
             } catch {
                 if generation == id && !closing {
-                    end(with: "豆包实时语音连接中断，请检查网络、API Key 和实时通话模型开通状态后重试。")
+                    fail(detail: Self.describe(error), stage: sessionCreated
+                         ? "会话建立后连接中断" : "会话建立前连接被拒绝/中断")
                 }
                 return
             }
         }
     }
 
+    // 握手/连接层失败（delegate 回调）：带 HTTP 状态码分类解释。
+    private func handshakeFailed(id: UUID, status: Int?, error: Error?) {
+        guard generation == id, !closing, active else { return }
+        if let status, status != 101 {
+            fail(detail: "握手 HTTP \(status)。" + Self.httpHint(status),
+                 stage: "会话建立前连接被拒绝")
+        } else if let error {
+            fail(detail: Self.describe(error),
+                 stage: sessionCreated ? "会话建立后连接中断" : "会话建立前连接被拒绝/中断")
+        }
+    }
+
+    private func fail(detail: String, stage: String) {
+        let text = stage + "：" + detail
+            + " 请确认已在火山引擎开通「豆包实时音视频通话模型」且账户有分钟额度，API Key 与语音识别 API 里同一把。"
+        lastErrorDetail = text
+        end(with: text)
+    }
+
+    private static func httpHint(_ status: Int) -> String {
+        switch status {
+        case 401: return "API Key 无效，或该 Key 未开通实时通话模型。"
+        case 403: return "无权限：实时通话模型未开通或额度不足。"
+        case 404: return "接口地址不存在（版本/路径问题）。"
+        case 429: return "请求过频或并发/额度受限。"
+        default: return "服务端拒绝了连接。"
+        }
+    }
+
+    private static func describe(_ error: Error) -> String {
+        let ns = error as NSError
+        return "\(error.localizedDescription)（\(ns.domain) \(ns.code)）"
+    }
+
     private func handle(_ root: [String: Any], type: String) {
         switch type {
         case "session.created":
+            sessionCreated = true
             if phase == .connecting { phase = .listening }
             message = model?.phoneReady == true
                 ? "已连接，切换到目标 App 后直接说话即可。"
@@ -254,25 +319,37 @@ final class DoubaoRealtimeSession {
             flushToolCalls()
             if phase == .speaking && scheduledBuffers == 0 { phase = .listening }
         case "response.function_call_arguments.done":
-            let callID = root["call_id"] as? String ?? UUID().uuidString
-            let name = root["name"] as? String ?? ""
-            let arguments = root["arguments"] as? String ?? "{}"
-            if !name.isEmpty {
-                pendingCalls.append((callID, name, arguments))
-                scheduleFlushFallback()
+            // 官方结构：下行 items 数组，每项带 call_id/name/arguments。
+            let items = root["items"] as? [[String: Any]] ?? [root]
+            for item in items {
+                let callID = item["call_id"] as? String ?? UUID().uuidString
+                let name = item["name"] as? String ?? ""
+                let arguments = item["arguments"] as? String ?? "{}"
+                if !name.isEmpty {
+                    pendingCalls.append((callID, name, arguments))
+                }
             }
+            if !pendingCalls.isEmpty { scheduleFlushFallback() }
         case "error":
-            let detail = (root["error"] as? [String: Any])?["message"] as? String
+            let err = root["error"] as? [String: Any] ?? [:]
+            let code = err["code"] as? String
+                ?? (err["code"] as? NSNumber)?.stringValue
+                ?? root["status_code"] as? String
+                ?? (root["status_code"] as? NSNumber)?.stringValue ?? ""
+            let detail = err["message"] as? String
                 ?? root["message"] as? String ?? "未知错误"
-            end(with: "豆包实时语音出错：" + detail)
+            fail(detail: "服务端错误"
+                 + (code.isEmpty ? "" : "（错误码 \(code)）") + "：" + detail,
+                 stage: sessionCreated ? "会话建立后服务端报错" : "会话建立前服务端拒绝")
         default:
             // ASR/回复字幕只做界面展示，不驱动播放状态。
             if type.contains("input_audio_transcription") {
                 if let delta = root["delta"] as? String { userSubtitle += delta }
                 if let transcript = root["transcript"] as? String { userSubtitle = transcript }
-            } else if type.contains("transcript") {
+            } else if type.contains("transcript") || type.contains("output_text") {
                 if let delta = root["delta"] as? String { assistantSubtitle += delta }
                 if let transcript = root["transcript"] as? String { assistantSubtitle = transcript }
+                if let text = root["text"] as? String { assistantSubtitle = text }
             }
         }
     }
@@ -298,21 +375,21 @@ final class DoubaoRealtimeSession {
         Task { [weak self] in
             guard let self else { return }
             phase = .executing
+            // 官方结构：items 数组回传（role=tool、原 call_id、input_text），
+            // 并行调用聚合后一次性回传；回传后模型自行继续回复，
+            // 官方未记载 response.create，不发送。
+            var items: [[String: Any]] = []
             for call in calls {
                 let result = await executeTool(name: call.name, arguments: call.arguments)
                 guard generation == id, active else { return }
-                try? await sendJSON([
-                    "type": "conversation.item.create",
-                    "item": [
-                        "type": "function_call_output",
-                        "role": "tool",
-                        "call_id": call.callID,
-                        "content": [["type": "input_text", "text": result]],
-                    ],
+                items.append([
+                    "call_id": call.callID,
+                    "role": "tool",
+                    "content": [["type": "input_text", "text": result]],
                 ])
             }
             guard generation == id, active else { return }
-            try? await sendJSON(["type": "response.create"])
+            try? await sendJSON(["type": "conversation.item.create", "items": items])
             if phase == .executing { phase = .listening }
         }
     }
@@ -563,6 +640,17 @@ final class DoubaoRealtimeSession {
     }
 }
 
+// 捕获 WebSocket 握手 HTTP 状态与连接错误，供界面诊断显示。
+final class DoubaoWSDelegate: NSObject, URLSessionWebSocketDelegate, @unchecked Sendable {
+    var onComplete: ((Int?, Error?) -> Void)?
+
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    didCompleteWithError error: Error?) {
+        let status = (task.response as? HTTPURLResponse)?.statusCode
+        if status != nil || error != nil { onComplete?(status, error) }
+    }
+}
+
 // MARK: - 实时会话界面
 
 struct DoubaoRealtimeView: View {
@@ -592,7 +680,12 @@ struct DoubaoRealtimeView: View {
                 if !session.message.isEmpty {
                     Text(session.message).font(.subheadline).foregroundStyle(.secondary)
                 }
-                Text("豆包实时语音是实时对话模式：边说边听，可随时打断。开始后把屏幕画面和麦克风发给火山引擎，按分钟计费（约 0.2 元/分钟）；需在火山引擎开通「豆包实时音视频通话模型」，用语音识别 API 里同一把豆包 API Key。切换到目标 App 后说话即可操控，回到这里可结束。")
+                if !session.lastErrorDetail.isEmpty && !session.active {
+                    Text("错误详情：" + session.lastErrorDetail)
+                        .font(.footnote).foregroundStyle(.red)
+                        .textSelection(.enabled)
+                }
+                Text("豆包实时语音是实时对话模式：边说边听，可随时打断。开始后把屏幕画面和麦克风发给火山引擎，按分钟计费（约 0.2 元/分钟）；需在火山引擎开通「豆包实时音视频通话模型」并确认账户有分钟额度（未开通/无额度服务端会直接拒绝连接），用语音识别 API 里同一把豆包 API Key。切换到目标 App 后说话即可操控，回到这里可结束。")
                     .font(.footnote).foregroundStyle(.secondary)
                 if !hasKey && !session.active {
                     Button {
